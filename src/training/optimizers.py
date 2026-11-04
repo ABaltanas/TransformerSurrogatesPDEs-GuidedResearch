@@ -1,6 +1,6 @@
 """Optimization and learning rate schedule managers."""
 
-from typing import Any, Iterable, Optional
+from typing import Any, Dict, Iterable, Optional
 import torch
 import torch.nn as nn
 from torch.optim import AdamW, Optimizer as TorchOptimizer
@@ -31,10 +31,19 @@ class StandardOptimizer(Optimizer):
         optimizer: TorchOptimizer,
         scheduler: Optional[Any] = None,
         parameters: Optional[Iterable[nn.Parameter]] = None,
+        use_amp: bool = False,
+        scaler: Optional[torch.amp.GradScaler] = None,
     ) -> None:
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.parameters = list(parameters) if parameters is not None else None
+        self.use_amp = use_amp
+        if scaler is not None:
+            self.scaler = scaler
+        elif use_amp:
+            self.scaler = torch.amp.GradScaler("cuda", enabled=torch.cuda.is_available())
+        else:
+            self.scaler = None
 
     @classmethod
     def create_adamw(
@@ -45,6 +54,7 @@ class StandardOptimizer(Optimizer):
         scheduler_type: Optional[str] = "cosine",
         epochs: int = 100,
         min_lr: float = 1e-6,
+        use_amp: bool = False,
     ) -> "StandardOptimizer":
         """Factory constructor instantiating AdamW and standard schedulers.
 
@@ -77,7 +87,12 @@ class StandardOptimizer(Optimizer):
         elif scheduler_type == "plateau":
             scheduler = ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=10, min_lr=min_lr)
 
-        return cls(optimizer=optimizer, scheduler=scheduler, parameters=params_list)
+        return cls(
+            optimizer=optimizer,
+            scheduler=scheduler,
+            parameters=params_list,
+            use_amp=use_amp,
+        )
 
     def zero_grad(self) -> None:
         """Reset parameter gradients."""
@@ -98,14 +113,22 @@ class StandardOptimizer(Optimizer):
         float
             Gradient norm before clipping (or 0.0 if not computed).
         """
-        loss.backward()
-
         grad_norm = 0.0
-        if max_grad_norm is not None and self.parameters is not None:
-            norm_tensor = nn.utils.clip_grad_norm_(self.parameters, max_grad_norm)
-            grad_norm = float(norm_tensor.item())
+        if self.scaler is not None and self.scaler.is_enabled():
+            self.scaler.scale(loss).backward()
+            if max_grad_norm is not None and self.parameters is not None:
+                self.scaler.unscale_(self.optimizer)
+                norm_tensor = nn.utils.clip_grad_norm_(self.parameters, max_grad_norm)
+                grad_norm = float(norm_tensor.item())
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+        else:
+            loss.backward()
+            if max_grad_norm is not None and self.parameters is not None:
+                norm_tensor = nn.utils.clip_grad_norm_(self.parameters, max_grad_norm)
+                grad_norm = float(norm_tensor.item())
+            self.optimizer.step()
 
-        self.optimizer.step()
         return grad_norm
 
     def epoch_step(self, metric: Optional[float] = None) -> float:
@@ -139,3 +162,70 @@ class StandardOptimizer(Optimizer):
             Learning rate from the first parameter group.
         """
         return float(self.optimizer.param_groups[0]["lr"])
+
+    def get_state_dict(self) -> Dict[str, Any]:
+        """Retrieve state dictionaries for persistence.
+
+        Returns
+        -------
+        Dict[str, Any]
+            State dictionary containing optimizer, scheduler, and scaler states.
+        """
+        states: Dict[str, Any] = {
+            "optimizer_state_dict": self.optimizer.state_dict(),
+        }
+        if self.scheduler is not None:
+            states["scheduler_state_dict"] = self.scheduler.state_dict()
+        if self.scaler is not None and hasattr(self.scaler, "state_dict"):
+            states["scaler_state_dict"] = self.scaler.state_dict()
+        return states
+
+    def load_state(
+        self,
+        checkpoint: Dict[str, Any],
+        device: Optional[torch.device] = None,
+        step_scheduler_to_epoch: Optional[int] = None,
+    ) -> None:
+        """Load optimizer, scaler, and scheduler states from a checkpoint.
+
+        Parameters
+        ----------
+        checkpoint : Dict[str, Any]
+            Loaded checkpoint payload.
+        device : Optional[torch.device], default=None
+            Target device to move optimizer tensor buffers (e.g. CUDA).
+        step_scheduler_to_epoch : Optional[int], default=None
+            If scheduler_state_dict is missing from checkpoint, fast-forward the scheduler
+            by this number of epochs to reach the proper learning rate.
+        """
+        if "optimizer_state_dict" in checkpoint and checkpoint["optimizer_state_dict"] is not None:
+            self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+            if device is not None:
+                self.to(device)
+
+        if (
+            "scaler_state_dict" in checkpoint
+            and checkpoint["scaler_state_dict"] is not None
+            and self.scaler is not None
+        ):
+            self.scaler.load_state_dict(checkpoint["scaler_state_dict"])
+
+        if (
+            "scheduler_state_dict" in checkpoint
+            and checkpoint["scheduler_state_dict"] is not None
+            and self.scheduler is not None
+        ):
+            self.scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+        elif step_scheduler_to_epoch is not None and step_scheduler_to_epoch > 0 and self.scheduler is not None:
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                for _ in range(step_scheduler_to_epoch):
+                    self.scheduler.step()
+
+    def to(self, device: torch.device) -> None:
+        """Move optimizer state tensors to the specified hardware device."""
+        for state in self.optimizer.state.values():
+            for k, v in state.items():
+                if isinstance(v, torch.Tensor):
+                    state[k] = v.to(device)

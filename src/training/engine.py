@@ -51,6 +51,7 @@ class TrainingEngine:
         optimizer: Optimizer,
         checkpointer: CheckpointHandler,
         logger: TelemetryLogger,
+        use_amp: bool = False,
     ) -> None:
         self.model_wrapper = model_wrapper
         self.batch_loader = batch_loader
@@ -58,6 +59,7 @@ class TrainingEngine:
         self.optimizer = optimizer
         self.checkpointer = checkpointer
         self.logger = logger
+        self.use_amp = use_amp
 
     def train(
         self,
@@ -66,6 +68,8 @@ class TrainingEngine:
         epochs: int,
         device: torch.device,
         max_grad_norm: Optional[float] = 1.0,
+        start_epoch: int = 1,
+        best_val_loss: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Execute full training and validation schedule.
 
@@ -81,17 +85,28 @@ class TrainingEngine:
             Hardware target device (e.g. cuda:0 or cpu).
         max_grad_norm : Optional[float], default=1.0
             Maximum gradient norm threshold for clipping.
+        start_epoch : int, default=1
+            Starting epoch index (useful when resuming from a checkpoint).
+        best_val_loss : Optional[float], default=None
+            Initial best validation loss benchmark. If None, queries checkpointer or uses inf.
 
         Returns
         -------
         Dict[str, Any]
             Execution summary containing best validation loss and checkpoint paths.
         """
-        best_val_loss = float("inf")
+        if best_val_loss is None:
+            if hasattr(self.checkpointer, "get_best_val_loss"):
+                best_val_loss = self.checkpointer.get_best_val_loss()
+            else:
+                best_val_loss = float("inf")
+
         model = self.model_wrapper.get_torch_module()
         model.to(device)
+        if hasattr(self.optimizer, "to"):
+            self.optimizer.to(device)
 
-        for epoch in range(1, epochs + 1):
+        for epoch in range(start_epoch, epochs + 1):
             self.logger.start_epoch(epoch, epochs, len(train_loader))
 
             # 1. Training step across all batches in train_loader
@@ -112,11 +127,16 @@ class TrainingEngine:
             if is_best:
                 best_val_loss = val_loss
 
+            save_states = {}
+            if hasattr(self.optimizer, "get_state_dict"):
+                save_states = self.optimizer.get_state_dict()
+
             self.checkpointer.save(
                 epoch=epoch,
                 model=model,
                 metrics=val_metrics,
                 is_best=is_best,
+                **save_states,
             )
 
         self.logger.close()
@@ -138,15 +158,17 @@ class TrainingEngine:
         model.train()
         accumulated_losses: Dict[str, float] = {}
         total_batches = len(dataloader)
+        amp_enabled = self.use_amp and device.type == "cuda"
 
         for batch_idx, raw_batch in enumerate(dataloader, start=1):
             # Transfer tensor batch to hardware device
             batch = self._transfer_batch_to_device(raw_batch, device)
             self.optimizer.zero_grad()
 
-            # Forward pass executed via ModelWrapper
-            predictions = self.model_wrapper.forward(batch)
-            loss, loss_components = self.loss_engine.compute(predictions, batch["targets"], batch)
+            # Forward pass executed via ModelWrapper with optional mixed precision
+            with torch.amp.autocast(device_type="cuda", dtype=torch.float16, enabled=amp_enabled):
+                predictions = self.model_wrapper.forward(batch)
+                loss, loss_components = self.loss_engine.compute(predictions, batch["targets"], batch)
 
             # Backward pass, gradient clipping, and weight update
             self.optimizer.step(loss, max_grad_norm=max_grad_norm)
@@ -170,12 +192,14 @@ class TrainingEngine:
         model.eval()
         accumulated_losses: Dict[str, float] = {}
         total_batches = len(dataloader)
+        amp_enabled = self.use_amp and device.type == "cuda"
 
         with torch.no_grad():
             for raw_batch in dataloader:
                 batch = self._transfer_batch_to_device(raw_batch, device)
-                predictions = self.model_wrapper.forward(batch)
-                _, loss_components = self.loss_engine.compute(predictions, batch["targets"], batch)
+                with torch.amp.autocast(device_type="cuda", dtype=torch.float16, enabled=amp_enabled):
+                    predictions = self.model_wrapper.forward(batch)
+                    _, loss_components = self.loss_engine.compute(predictions, batch["targets"], batch)
 
                 for k, v in loss_components.items():
                     accumulated_losses[k] = accumulated_losses.get(k, 0.0) + v

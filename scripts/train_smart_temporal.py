@@ -134,6 +134,31 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--subsampled_points", type=int, default=101, help="Points in subsampled geometry attention.")
     parser.add_argument("--num_blocks", type=int, default=6, help="Number of encoder-decoder transformer blocks.")
     parser.add_argument("--num_heads", type=int, default=8, help="Number of attention heads.")
+    parser.add_argument(
+        "--pos_scale_factor",
+        type=float,
+        default=1000.0,
+        help="Coordinate scaling factor before positional encoding.",
+    )
+    parser.add_argument(
+        "--dropout",
+        type=float,
+        default=0.0,
+        help="Dropout probability applied within attention and feed-forward layers.",
+    )
+    parser.add_argument(
+        "--use_amp",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable automatic mixed precision (AMP FP16) for GPU training.",
+    )
+    parser.add_argument(
+        "--resume",
+        nargs="?",
+        const="latest.pt",
+        default=None,
+        help="Resume training from checkpoint (e.g. latest.pt, checkpoint_epoch_0047.pt).",
+    )
     # Execution setup
     parser.add_argument(
         "--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu", help="Target device."
@@ -161,6 +186,7 @@ def main() -> None:
     print(f"Models Save Directory:  {args.models_dir}")
     print(f"Conditioning Params:    parameter_channels={args.parameter_channels} (time t in [0, 1])")
     print(f"Epochs:                 {args.epochs} (Batch Size: {args.batch_size})")
+    print(f"Mixed Precision (AMP):  {args.use_amp}")
     print("=" * 80)
 
     # 2. Ingest Normalization Moments
@@ -208,8 +234,8 @@ def main() -> None:
         "subsampled_geometry_points": args.subsampled_points,
         "num_encoder_decoder_blocks": args.num_blocks,
         "num_heads": args.num_heads,
-        "pos_scale_factor": 1000.0,
-        "dropout": 0.0,
+        "pos_scale_factor": args.pos_scale_factor,
+        "dropout": args.dropout,
     }
 
     model_wrapper = SMARTModelWrapper(config=smart_config)
@@ -227,10 +253,48 @@ def main() -> None:
         weight_decay=args.weight_decay,
         scheduler_type=scheduler_type,
         epochs=args.epochs,
+        use_amp=args.use_amp,
     )
 
     args.models_dir.mkdir(parents=True, exist_ok=True)
     checkpointer = TorchCheckpointHandler(checkpoint_dir=args.models_dir, keep_last_n=3)
+
+    # State restoration if resuming
+    start_epoch = 1
+    best_val_loss = None
+
+    if args.resume is not None:
+        ckpt_target = Path(args.resume)
+        if not ckpt_target.is_absolute() and not ckpt_target.exists():
+            ckpt_target = args.models_dir / ckpt_target
+
+        if not ckpt_target.exists():
+            latest_found = checkpointer.get_latest_checkpoint_path()
+            if latest_found is not None and latest_found.exists():
+                ckpt_target = latest_found
+            else:
+                raise FileNotFoundError(f"Resume checkpoint not found at: {ckpt_target}")
+
+        print(f"\nResuming training from checkpoint: {ckpt_target}")
+        loaded_payload = checkpointer.load_checkpoint(ckpt_target, torch_module)
+        resumed_epoch = loaded_payload.get("epoch", 0)
+        start_epoch = resumed_epoch + 1
+
+        optimizer.load_state(
+            loaded_payload, device=device, step_scheduler_to_epoch=resumed_epoch
+        )
+        best_val_loss = checkpointer.get_best_val_loss()
+
+        print(f"Resumed at Starting Epoch: {start_epoch} / {args.epochs}")
+        print(f"Active Learning Rate:     {optimizer.get_learning_rate():.4e}")
+        print(f"Historical Best Val Loss: {best_val_loss:.4e}\n")
+
+        if start_epoch > args.epochs:
+            print(
+                f"Checkpoint is already at epoch {resumed_epoch}, which meets or exceeds "
+                f"target epochs {args.epochs}. Nothing to train."
+            )
+            return
 
     cli_logger = CliProgressMonitor(batch_size=args.batch_size)
     json_logger = JsonMetricsLogger(log_file=args.models_dir / "training_metrics.jsonl")
@@ -244,6 +308,7 @@ def main() -> None:
         optimizer=optimizer,
         checkpointer=checkpointer,
         logger=composite_logger,
+        use_amp=args.use_amp,
     )
 
     # 7. Execute Training Loop
@@ -253,6 +318,8 @@ def main() -> None:
         epochs=args.epochs,
         device=device,
         max_grad_norm=args.max_grad_norm,
+        start_epoch=start_epoch,
+        best_val_loss=best_val_loss,
     )
 
     print("\nTraining completed successfully!")
@@ -262,7 +329,8 @@ def main() -> None:
     # 8. Post-Training Telemetry Analysis & KPI Chart Generation
     from src.evaluation.training_history import TrainingTelemetryAnalyzer
 
-    lr_str = f"{args.lr:.1e}" if abs(args.lr - 1e-4) >= 1e-6 else "1e-4"
+    raw_lr_str = f"{args.lr:.1e}".replace("e-0", "e-").replace("e+0", "e+")
+    lr_str = raw_lr_str.replace(".0e", "e") if ".0e" in raw_lr_str else raw_lr_str
     training_params = f"epochs_{args.epochs}_batch_{args.batch_size}_lr_{lr_str}"
     dataset_name = args.data_dir.name
     experiment_name = args.models_dir.name
