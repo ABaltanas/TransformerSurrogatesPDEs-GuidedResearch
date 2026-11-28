@@ -230,13 +230,17 @@ class TrainingEngine:
             targets = batch.targets if hasattr(batch, "targets") else batch["targets"]
             self.optimizer.zero_grad()
 
-            # Forward pass executed via ModelWrapper with optional mixed precision
+            # Forward pass + differentiable reconstruction executed with optional AMP
             with torch.amp.autocast(
                 device_type="cuda",
                 dtype=torch.float16,
                 enabled=amp_enabled,
             ):
                 predictions = self.model_wrapper.forward(batch)
+                predictions = self.batch_loader.reconstruct_predictions(
+                    predictions,
+                    batch,
+                )
                 loss, loss_components = self.loss_engine.compute(
                     predictions,
                     targets,
@@ -279,6 +283,10 @@ class TrainingEngine:
                     enabled=amp_enabled,
                 ):
                     predictions = self.model_wrapper.forward(batch)
+                    predictions = self.batch_loader.reconstruct_predictions(
+                        predictions,
+                        batch,
+                    )
                     _, loss_components = self.loss_engine.compute(
                         predictions,
                         targets,

@@ -138,6 +138,33 @@ class BatchLoader(ABC):
             )
         return self._test_loader
 
+    def reconstruct_predictions(
+        self,
+        predictions: Dict[str, torch.Tensor],
+        batch: Optional[Any] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Reconstruct model-native outputs into canonical dataset field tensors.
+
+        Default identity pass-through for loaders whose models operate directly
+        on the canonical dataset layout (e.g., grid-based models using
+        ``StandardBatchLoader``). Subclasses that partition spatial domains
+        during collation override this method to invert the partition while
+        preserving PyTorch autograd graphs.
+
+        Parameters
+        ----------
+        predictions : Dict[str, torch.Tensor]
+            Raw prediction tensors produced by ``ModelWrapper.forward``.
+        batch : Optional[Any], default=None
+            Corresponding input batch contract providing shape or metadata context.
+
+        Returns
+        -------
+        Dict[str, torch.Tensor]
+            Prediction dictionary augmented with canonical reconstructed fields.
+        """
+        return predictions
+
     def _build_loader(
         self,
         samples: SampleCollection,

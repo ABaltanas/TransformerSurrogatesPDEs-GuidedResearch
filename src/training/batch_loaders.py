@@ -84,6 +84,36 @@ class SurfVolBatchLoader(BatchLoader):
             metadata=metadata,
         )
 
+    def reconstruct_predictions(
+        self,
+        predictions: Dict[str, torch.Tensor],
+        batch: Optional[SurfVolBatch] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Unpack surface/volume predictions and delegate to ``_reconstruct_surf_vol``.
+
+        Parameters
+        ----------
+        predictions : Dict[str, torch.Tensor]
+            Model output dictionary containing ``surf_pred`` and ``vol_pred``.
+        batch : Optional[SurfVolBatch], default=None
+            Input ``SurfVolBatch`` providing optional mesh metadata for dynamic
+            shape inference.
+
+        Returns
+        -------
+        Dict[str, torch.Tensor]
+            Non-mutating shallow copy of ``predictions`` merged with the
+            reconstructed canonical fields returned by ``_reconstruct_surf_vol``.
+        """
+        surf_pred = predictions["surf_pred"]
+        vol_pred = predictions["vol_pred"]
+        reconstructed = self._reconstruct_surf_vol(
+            surf_pred=surf_pred,
+            vol_pred=vol_pred,
+            batch=batch,
+        )
+        return {**predictions, **reconstructed}
+
     @abstractmethod
     def _extract_surf_vol(
         self,
@@ -103,6 +133,31 @@ class SurfVolBatchLoader(BatchLoader):
             ``geo``, ``surf_query_pos``, and ``vol_query_pos``, plus target
             arrays (``surf_data``, ``vol_data``, ``displacements``), optional
             ``params``, and any auxiliary metadata arrays.
+        """
+        pass
+
+    @abstractmethod
+    def _reconstruct_surf_vol(
+        self,
+        surf_pred: torch.Tensor,
+        vol_pred: torch.Tensor,
+        batch: Optional[SurfVolBatch] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Invert ``_extract_surf_vol`` by stitching surface and volume predictions.
+
+        Parameters
+        ----------
+        surf_pred : torch.Tensor
+            Surface predictions of shape ``(B, N_surf, C_surf)``.
+        vol_pred : torch.Tensor
+            Interior volume predictions of shape ``(B, N_vol, C_vol)``.
+        batch : Optional[SurfVolBatch], default=None
+            Optional input batch contract providing spatial metadata.
+
+        Returns
+        -------
+        Dict[str, torch.Tensor]
+            Dictionary of canonical reconstructed physical fields (differentiable).
         """
         pass
 
@@ -295,6 +350,70 @@ class DieDatasetSurfVolBatchLoader(SurfVolBatchLoader):
             extracted["params"] = stacked_params
 
         return extracted
+
+    def _reconstruct_surf_vol(
+        self,
+        surf_pred: torch.Tensor,
+        vol_pred: torch.Tensor,
+        batch: Optional[SurfVolBatch] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Stitch surface and volume forging predictions into ``(B, nx, ny, 2)`` mesh.
+
+        Parameters
+        ----------
+        surf_pred : torch.Tensor
+            Predicted displacements along top contacting boundary, shape
+            ``(B, nx, C_surf)``.
+        vol_pred : torch.Tensor
+            Predicted displacements in interior continuum, shape
+            ``(B, nx * (ny - 1), C_vol)``.
+        batch : Optional[SurfVolBatch], default=None
+            Optional input batch carrying ``metadata['coords_initial']`` for
+            exact ``(nx, ny)`` shape resolution.
+
+        Returns
+        -------
+        Dict[str, torch.Tensor]
+            Dictionary containing ``'displacements'`` of shape ``(B, nx, ny, 2)``.
+
+        Raises
+        ------
+        ValueError
+            If ``batch`` lacks ``coords_initial`` and ``vol_pred.shape[1]`` is
+            not divisible by ``nx``.
+        """
+        if batch is not None and "coords_initial" in batch.metadata:
+            batch_size, nx, ny, _ = batch.metadata["coords_initial"].shape
+            batch_size = int(batch_size)
+            nx = int(nx)
+            ny_interior = int(ny) - 1
+        else:
+            batch_size = int(surf_pred.shape[0])
+            nx = int(surf_pred.shape[1])
+            if vol_pred.shape[1] % nx != 0:
+                raise ValueError(
+                    f"Cannot infer interior grid height: vol_pred length "
+                    f"{vol_pred.shape[1]} is not divisible by nx={nx}."
+                )
+            ny_interior = int(vol_pred.shape[1] // nx)
+
+        vol_mesh = vol_pred.reshape(batch_size, nx, ny_interior, -1)
+
+        if self._surface_channels == 2:
+            surf_mesh = surf_pred.unsqueeze(2)
+        elif self._surface_channels == 1:
+            surf_ux = torch.zeros(
+                (batch_size, nx, 1, 1),
+                device=surf_pred.device,
+                dtype=surf_pred.dtype,
+            )
+            surf_uy = surf_pred.unsqueeze(2)
+            surf_mesh = torch.cat([surf_ux, surf_uy], dim=-1)
+        else:
+            surf_mesh = surf_pred[:, :, :2].unsqueeze(2)
+
+        full_u = torch.cat([vol_mesh[:, :, :, :2], surf_mesh[:, :, :, :2]], dim=2)
+        return {"displacements": full_u}
 
 
 class StandardBatchLoader(BatchLoader):
