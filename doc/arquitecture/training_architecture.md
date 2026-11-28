@@ -105,6 +105,7 @@ classDiagram
     BatchLoader <|-- StandardBatchLoader
     SurfVolBatchLoader ..> SurfVolBatch : "produces"
     SMARTModelWrapper ..> SurfVolBatch : "consumes"
+    UPDEtModelWrapper ..> SurfVolBatch : "consumes"
 
     %% LossEngine Implementations
     LossEngine <|-- RelativeL2LossEngine
@@ -219,6 +220,13 @@ classDiagram
         +get_torch_module() Module
     }
 
+    class UPDEtModelWrapper {
+        +type EXPECTED_BATCH_TYPE$ = SurfVolBatch
+        -PointCloudModel _model
+        +forward(batch: SurfVolBatch) Dict~str, Tensor~
+        +get_torch_module() Module
+    }
+
     class BatchLoader {
         <<abstract>>
         +type BATCH_TYPE$
@@ -294,20 +302,17 @@ classDiagram
 
 ### 4.2 `ModelWrapper` (Model Boundary & Forward Execution)
 * **Contract:**
-  - `EXPECTED_BATCH_TYPE: type` (validated against `batch_loader.BATCH_TYPE` inside `TrainingEngine.__init__`)
-  - `forward(batch: Any) -> Dict[str, torch.Tensor]` (`SurfVolBatch` for `SMARTModelWrapper`)
+  - `EXPECTED_BATCH_TYPE: type` (validated against `batch_loader.BATCH_TYPE` inside `TrainingEngine.__init__` and `EvaluationEngine.evaluate`)
+  - `forward(batch: Any) -> Dict[str, torch.Tensor]` (`SurfVolBatch` for `SMARTModelWrapper` and `UPDEtModelWrapper`)
   - `get_torch_module() -> torch.nn.Module`
-* **Purpose:** **Houses, initializes, and owns the deep learning model instance.** It isolates model-specific forward signatures and reconstructs unified prediction tensors.
+* **Purpose:** **Houses, initializes, and owns the deep learning model instance.** It isolates model-specific forward signatures while remaining completely dataset-agnostic (canonical output mesh reconstruction is owned by `BatchLoader.reconstruct_predictions`).
 * **Responsibilities:**
-  1. **Instantiation:** In `__init__`, it instantiates the neural network (`self.model = SMART(...)`) using provided architecture hyperparameters.
-  2. **Parameter Exposure:** Exposes `get_torch_module()` so that PyTorch optimizers can register the model's trainable parameters (`optimizer = AdamW(wrapper.get_torch_module().parameters())`).
-  3. **Forward Translation:** Unpacks `batch` keys, executes the forward pass, and collects the model's raw outputs.
-  4. **Output Reconstruction:** Reassembles partitioned outputs into a standard dictionary containing the full displacement field `(B, 101, 31, 2)`.
-* **Concrete Example: SMART Model Adaptation (`SMARTModelWrapper`):**
-  - **Internal Model Instantiation:** During initialization, it instantiates the underlying `SMART` transformer instance, configuring parameters such as latent geometry point counts, attention heads, encoder/decoder blocks, and embedding dimensions.
-  - **Signature Unpacking:** During `forward()`, it unpacks the model-specific tensors (`geo`, `surf_query_pos`, `vol_query_pos`, and optional `params`) from the unified batch dictionary and routes them into the model's native forward call.
-  - **Output Field Reconstruction:** Because SMART produces partitioned outputs (`surf_pred` for contact boundary displacements and `vol_pred` for interior continuum displacements), the wrapper invokes its internal reconstruction method (`_reconstruct_displacement_field()`) to stitch them back into the standard 4D tensor `(B, 101, 31, 2)`.
-  - **Module Exposure:** Returns the internal `torch.nn.Module` via `get_torch_module()`, allowing `Optimizer` and PyTorch utility functions to access parameters, track gradients, and manage device transfers without needing direct access to wrapper internals.
+  1. **Instantiation:** In `__init__`, instantiates the underlying neural network (`SMART` or uPDEt `PointCloudModel`) using provided architecture hyperparameters.
+  2. **Parameter Exposure:** Exposes `get_torch_module()` so that PyTorch optimizers can register trainable parameters and checkpointers can serialize state dicts.
+  3. **Forward Translation:** Unpacks `batch` fields, adapts model-specific tensor shapes (e.g., 3D vs. 2D `params`, optional 2D-to-3D coordinate padding), executes the forward pass, and returns native prediction tensors (`{"surf_pred", "vol_pred"}`).
+* **Concrete Implementations:**
+  - **[`SMARTModelWrapper`](./model_wrappers/SMARTModelWrapper.md):** Encapsulates `SMART`, unsqueezes 2D `params` to `(B, 1, cond_dim)`, and returns `{"surf_pred", "vol_pred"}`.
+  - **[`UPDEtModelWrapper`](./model_wrappers/UPDEtModelWrapper.md):** Encapsulates uPDEt-KNN `PointCloudModel` in query mode, validates RoPE/hierarchy parameters, keeps `params` 2D `(B, cond_dim)`, optionally pads 2D coordinates to 3D (`pad_2d_to_3d`), discards support-point outputs, and returns `{"surf_pred", "vol_pred"}`.
 
 
 ### 4.3 `LossEngine` (Objective Formulation)
