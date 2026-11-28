@@ -1,7 +1,7 @@
 """Training script for the time-conditioned SMART surrogate model on ds_plasticity_temporal.
 
 Utilizes the modular TrainingEngine architecture and component strategies from src.training:
-- SMARTBatchLoader for geometry, surface/volume partitioning, and time parameter conditioning
+- DieDatasetSurfVolBatchLoader for geometry, surface/volume partitioning, and time parameter conditioning
 - SMARTModelWrapper housing the SMART architecture with parameter_channels=1
 - RelativeL2LossEngine for relative Frobenius L2 error minimization
 - StandardOptimizer managing AdamW and CosineAnnealing scheduling
@@ -19,7 +19,7 @@ import time
 from typing import Any, Dict, List, Optional
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import Dataset
 
 # Ensure repository root is on sys.path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -29,12 +29,12 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.training import (
     CliProgressMonitor,
     CompositeTelemetryLogger,
+    DieDatasetSurfVolBatchLoader,
     EarlyStoppingKillSwitch,
     JsonMetricsLogger,
     OptimizerController,
     OptimizerFactory,
     RelativeL2LossEngine,
-    SMARTBatchLoader,
     SMARTModelWrapper,
     StandardOptimizer,
     TorchCheckpointHandler,
@@ -325,32 +325,29 @@ def main() -> None:
     with open(stats_path, "r", encoding="utf-8") as f:
         stats = json.load(f)
 
-    # 3. Create Datasets and DataLoaders
+    # 3. Create Datasets and DataModule-style BatchLoader
     train_npz = args.data_dir / "train.npz"
     val_npz = args.data_dir / "val.npz"
 
     train_dataset = PlasticityPartitionDataset(train_npz)
     val_dataset = PlasticityPartitionDataset(val_npz)
 
-    batch_loader = SMARTBatchLoader(stats=stats)
-
-    train_loader = DataLoader(
-        train_dataset,
+    batch_loader = DieDatasetSurfVolBatchLoader(
+        train_samples=train_dataset,
+        val_samples=val_dataset,
         batch_size=args.batch_size,
-        shuffle=True,
-        collate_fn=batch_loader.loadDataset,
-        num_workers=0,
-    )
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=args.batch_size,
-        shuffle=False,
-        collate_fn=batch_loader.loadDataset,
+        stats=stats,
         num_workers=0,
     )
 
-    print(f"Loaded Train Partition: {len(train_dataset)} instances ({len(train_loader)} batches)")
-    print(f"Loaded Val Partition:   {len(val_dataset)} instances ({len(val_loader)} batches)")
+    print(
+        f"Loaded Train Partition: {len(train_dataset)} instances "
+        f"({len(batch_loader.get_train_loader())} batches)"
+    )
+    print(
+        f"Loaded Val Partition:   {len(val_dataset)} instances "
+        f"({len(batch_loader.get_val_loader())} batches)"
+    )
 
     # 4. Instantiate SMART ModelWrapper with parameter_channels=1
     smart_config = {
@@ -487,8 +484,6 @@ def main() -> None:
     # 7. Execute Training Loop
     training_start_time = time.time()
     summary = engine.train(
-        train_loader=train_loader,
-        val_loader=val_loader,
         epochs=args.epochs,
         device=device,
         max_grad_norm=args.max_grad_norm,

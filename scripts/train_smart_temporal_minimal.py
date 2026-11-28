@@ -1,19 +1,19 @@
 """Minimal, didactic version of scripts/train_smart_temporal.py.
 
 Goal: clearly show what comes from PyTorch, what comes from src/training/,
-and how DataLoader, SMARTBatchLoader, SMARTModelWrapper, and TrainingEngine connect,
-without extra classes or auxiliary logic (argparse, resume, plotting, etc.).
+and how DieDatasetSurfVolBatchLoader, SMARTModelWrapper, and TrainingEngine
+connect via typed SurfVolBatch contracts, without extra boilerplate.
 """
 
 import json
 from pathlib import Path
 import sys
+from typing import Dict, List
 
 import numpy as np
 
 # ─── [PYTORCH] Everything imported from PyTorch ──────────────────────────────
 import torch
-from torch.utils.data import DataLoader
 
 # Ensure the repository root is on sys.path so src.training can be imported
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -22,32 +22,42 @@ if str(PROJECT_ROOT) not in sys.path:
 
 # ─── [THIS REPO] Custom training components from src/training/ ───────────────
 from src.training import (
-    CliProgressMonitor,      # Terminal progress bar and epoch metrics
-    OptimizerFactory,        # Builds AdamW/Lion + LR scheduler + kill switch
-    RelativeL2LossEngine,    # Computes relative L2 error between prediction and target
-    SMARTBatchLoader,        # Translates B NumPy samples -> SMART tensor batch
-    SMARTModelWrapper,       # Wraps SMART, runs forward pass, and reconstructs 101x31 mesh
-    TorchCheckpointHandler,  # Saves best_model.pt and latest.pt to disk
-    TrainingEngine,          # Orchestrates the epoch and batch training loop
+    CliProgressMonitor,            # Terminal progress bar and epoch metrics
+    DieDatasetSurfVolBatchLoader,  # Owns DataLoaders and builds SurfVolBatch contracts
+    OptimizerFactory,              # Builds AdamW/Lion + LR scheduler + kill switch
+    RelativeL2LossEngine,          # Computes relative L2 error between prediction and target
+    SMARTModelWrapper,             # Wraps SMART, runs forward pass, and reconstructs 101x31 mesh
+    TorchCheckpointHandler,        # Saves best_model.pt and latest.pt to disk
+    TrainingEngine,                # Orchestrates the epoch and batch training loop
 )
 
 
-def load_sample_list(npz_path: Path):
+def load_sample_list(npz_path: Path) -> List[Dict[str, np.ndarray]]:
     """Read an .npz archive and return a plain list of NumPy dicts (1 dict = 1 sample).
 
-    No custom Dataset subclass is needed: torch.utils.data.DataLoader accepts
-    any list directly because it already supports len() and indexing [i].
+    No custom Dataset subclass is needed: PyTorch DataLoader inside BatchLoader
+    accepts any list directly because it already supports len() and indexing [i].
+
+    Parameters
+    ----------
+    npz_path : Path
+        Path to a preprocessed partition archive (train.npz or val.npz).
+
+    Returns
+    -------
+    List[Dict[str, np.ndarray]]
+        List of raw sample dictionaries.
     """
     d = np.load(npz_path)
     n = len(d["die_boundary"])
     has_time = "time_params" in d
 
-    samples = []
+    samples: List[Dict[str, np.ndarray]] = []
     for i in range(n):
-        sample = {
-            "die_boundary":   d["die_boundary"][i],    # (101, 2) in mm
+        sample: Dict[str, np.ndarray] = {
+            "die_boundary": d["die_boundary"][i],      # (101, 2) in mm
             "coords_initial": d["coords_initial"][i],  # (101, 31, 2) in mm
-            "displacements":  d["displacements"][i],   # (101, 31, 2) in mm
+            "displacements": d["displacements"][i],    # (101, 31, 2) in mm
         }
         if has_time:
             sample["time_params"] = d["time_params"][i]  # (1,) normalized time t in [0, 1]
@@ -56,6 +66,7 @@ def load_sample_list(npz_path: Path):
 
 
 def main() -> None:
+    """Run minimal end-to-end SMART training with typed SurfVolBatch contracts."""
     # Basic configuration
     data_dir = PROJECT_ROOT / "data" / "processed" / "ds_plasticity_temporal"
     models_dir = PROJECT_ROOT / "models" / "smart_temporal_minimal"
@@ -68,21 +79,12 @@ def main() -> None:
     train_samples = load_sample_list(data_dir / "train.npz")  # list of N_train dicts
     val_samples = load_sample_list(data_dir / "val.npz")      # list of N_val dicts
 
-    # 2. [THIS REPO] + [PYTORCH]: Connect samples -> SMARTBatchLoader -> DataLoader
-    #    On each iteration, DataLoader draws B samples and calls batch_loader.loadDataset(B_samples)
-    batch_loader = SMARTBatchLoader(stats=stats)  # [THIS REPO]
-
-    train_loader = DataLoader(                    # [PYTORCH]
-        train_samples,
+    # 2. [THIS REPO]: Build DataModule-style BatchLoader owning train/val DataLoaders
+    batch_loader = DieDatasetSurfVolBatchLoader(
+        train_samples=train_samples,
+        val_samples=val_samples,
         batch_size=batch_size,
-        shuffle=True,
-        collate_fn=batch_loader.loadDataset,
-    )
-    val_loader = DataLoader(                      # [PYTORCH]
-        val_samples,
-        batch_size=batch_size,
-        shuffle=False,
-        collate_fn=batch_loader.loadDataset,
+        stats=stats,
     )
 
     # 3. [THIS REPO]: Instantiate the SMART network inside its wrapper
@@ -101,7 +103,7 @@ def main() -> None:
     checkpointer = TorchCheckpointHandler(checkpoint_dir=models_dir)
     logger = CliProgressMonitor(batch_size=batch_size)
 
-    # 5. [THIS REPO]: Assemble TrainingEngine and start training
+    # 5. [THIS REPO]: Assemble TrainingEngine (validates BATCH_TYPE vs EXPECTED_BATCH_TYPE)
     engine = TrainingEngine(
         model_wrapper=model_wrapper,
         batch_loader=batch_loader,
@@ -112,12 +114,13 @@ def main() -> None:
     )
 
     summary = engine.train(
-        train_loader=train_loader,
-        val_loader=val_loader,
         epochs=epochs,
         device=device,
     )
-    print(f"\nDone. Best val loss: {summary['best_val_loss']:.4e} | {summary['best_checkpoint']}")
+    print(
+        f"\nDone. Best val loss: {summary['best_val_loss']:.4e} "
+        f"| {summary['best_checkpoint']}"
+    )
 
 
 if __name__ == "__main__":
