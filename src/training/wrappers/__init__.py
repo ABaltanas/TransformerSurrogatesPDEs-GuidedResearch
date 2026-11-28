@@ -1,5 +1,6 @@
 """Model wrappers encapsulating deep learning surrogate architectures."""
 
 from src.training.wrappers.smart_wrapper import SMARTModelWrapper
+from src.training.wrappers.updet_wrapper import UPDEtModelWrapper
 
-__all__ = ["SMARTModelWrapper"]
+__all__ = ["SMARTModelWrapper", "UPDEtModelWrapper"]
