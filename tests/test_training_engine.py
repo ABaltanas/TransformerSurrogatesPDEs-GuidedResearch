@@ -337,7 +337,7 @@ def test_optimizer_and_checkpoint_handler() -> None:
 
 
 def test_smart_model_wrapper() -> None:
-    """Test SMARTModelWrapper initialization, forward pass, and output reconstruction."""
+    """Test SMARTModelWrapper forward pass returns native partitioned outputs."""
     dataset = DummyPlasticityDataset(num_samples=2)
     loader = DieDatasetSurfVolBatchLoader(test_samples=dataset, batch_size=2)
     batch = next(iter(loader.get_test_loader()))
@@ -359,12 +359,135 @@ def test_smart_model_wrapper() -> None:
     assert isinstance(wrapper.get_torch_module(), nn.Module)
 
     predictions = wrapper.forward(batch)
-    assert "surf_pred" in predictions
-    assert "vol_pred" in predictions
-    assert "displacements" in predictions
+    assert set(predictions.keys()) == {"surf_pred", "vol_pred"}
+    assert predictions["surf_pred"].shape == (2, 101, 2)
+    assert predictions["vol_pred"].shape == (2, 3030, 2)
 
-    # Verify reconstructed full mesh shape (B, 101, 31, 2)
-    assert predictions["displacements"].shape == (2, 101, 31, 2)
+    # Reconstruct full mesh via BatchLoader
+    reconstructed = loader.reconstruct_predictions(predictions, batch)
+    assert "surf_pred" in reconstructed
+    assert "vol_pred" in reconstructed
+    assert reconstructed["displacements"].shape == (2, 101, 31, 2)
+
+
+def test_reconstruct_predictions_dynamic_shapes_and_channels() -> None:
+    """Test DieDatasetSurfVolBatchLoader._reconstruct_surf_vol across grid sizes and channels."""
+    # 1. Non-standard 21x11 mesh with surface_channels=2 (both with batch and batch=None)
+    b, nx, ny = 3, 21, 11
+    loader_2ch = DieDatasetSurfVolBatchLoader(surface_channels=2)
+    surf_pred = torch.ones((b, nx, 2), dtype=torch.float32) * 5.0
+    vol_pred = torch.ones((b, nx * (ny - 1), 2), dtype=torch.float32) * 2.0
+    mock_batch = SurfVolBatch(
+        geo=torch.zeros((b, nx, 2)),
+        surf_query_pos=torch.zeros((b, nx, 2)),
+        vol_query_pos=torch.zeros((b, nx * (ny - 1), 2)),
+        metadata={"coords_initial": torch.zeros((b, nx, ny, 2))},
+    )
+
+    out_with_batch = loader_2ch.reconstruct_predictions(
+        {"surf_pred": surf_pred, "vol_pred": vol_pred},
+        batch=mock_batch,
+    )
+    out_no_batch = loader_2ch.reconstruct_predictions(
+        {"surf_pred": surf_pred, "vol_pred": vol_pred},
+        batch=None,
+    )
+    assert out_with_batch["displacements"].shape == (b, nx, ny, 2)
+    assert torch.allclose(out_with_batch["displacements"], out_no_batch["displacements"])
+    assert torch.allclose(out_with_batch["displacements"][:, :, -1, :], surf_pred)
+    assert torch.allclose(
+        out_with_batch["displacements"][:, :, :-1, :],
+        vol_pred.reshape(b, nx, ny - 1, 2),
+    )
+
+    # 2. surface_channels=1 zero-fills u_x along the top surface
+    loader_1ch = DieDatasetSurfVolBatchLoader(surface_channels=1)
+    surf_pred_1ch = torch.ones((b, nx, 1), dtype=torch.float32) * -3.0
+    out_1ch = loader_1ch.reconstruct_predictions(
+        {"surf_pred": surf_pred_1ch, "vol_pred": vol_pred},
+        batch=mock_batch,
+    )
+    assert out_1ch["displacements"].shape == (b, nx, ny, 2)
+    assert torch.all(out_1ch["displacements"][:, :, -1, 0] == 0.0)
+    assert torch.all(out_1ch["displacements"][:, :, -1, 1] == -3.0)
+
+    # 3. Non-divisible volume length without metadata raises ValueError
+    bad_vol = torch.zeros((b, nx * (ny - 1) + 1, 2), dtype=torch.float32)
+    with pytest.raises(ValueError, match="not divisible"):
+        loader_2ch.reconstruct_predictions(
+            {"surf_pred": surf_pred, "vol_pred": bad_vol},
+            batch=None,
+        )
+
+
+def test_reconstruct_predictions_preserves_autograd() -> None:
+    """Verify gradients backpropagate through reconstructed displacements to surf/vol."""
+    loader = DieDatasetSurfVolBatchLoader(surface_channels=2)
+    surf_pred = torch.randn((2, 11, 2), requires_grad=True)
+    vol_pred = torch.randn((2, 11 * 5, 2), requires_grad=True)
+
+    reconstructed = loader.reconstruct_predictions(
+        {"surf_pred": surf_pred, "vol_pred": vol_pred},
+        batch=None,
+    )
+    loss = reconstructed["displacements"].pow(2).sum()
+    loss.backward()
+
+    assert surf_pred.grad is not None and surf_pred.grad.abs().sum().item() > 0.0
+    assert vol_pred.grad is not None and vol_pred.grad.abs().sum().item() > 0.0
+
+
+def test_standard_batch_loader_reconstruct_passthrough() -> None:
+    """Verify StandardBatchLoader inherits identity pass-through reconstruct_predictions."""
+    loader = StandardBatchLoader()
+    preds = {"displacements": torch.randn((2, 101, 31, 2))}
+    out = loader.reconstruct_predictions(preds)
+    assert out is preds
+
+
+def test_training_engine_with_composite_physics_loss() -> None:
+    """Verify TrainingEngine reconstructs displacements for CompositePhysicsLossEngine."""
+    temp_dir = Path(tempfile.mkdtemp(prefix="test_physics_loss_engine_"))
+    try:
+        dataset = DummyPlasticityDataset(num_samples=4)
+        loader = DieDatasetSurfVolBatchLoader(
+            train_samples=dataset,
+            val_samples=dataset,
+            batch_size=2,
+        )
+        config = {
+            "spatial_dim": 2,
+            "surface_channels": 2,
+            "volume_channels": 2,
+            "latent_dim": 16,
+            "latent_geometry_points": 8,
+            "subsampled_geometry_points": 16,
+            "num_encoder_decoder_blocks": 1,
+            "num_heads": 2,
+        }
+        wrapper = SMARTModelWrapper(config=config)
+        loss_engine = CompositePhysicsLossEngine(lambda_contact=0.5)
+        optimizer = StandardOptimizer.create_adamw(
+            wrapper.get_torch_module().parameters(),
+            lr=1e-3,
+            epochs=1,
+        )
+        checkpointer = TorchCheckpointHandler(checkpoint_dir=temp_dir, keep_last_n=1)
+        logger = CliProgressMonitor(batch_size=2)
+
+        engine = TrainingEngine(
+            model_wrapper=wrapper,
+            batch_loader=loader,
+            loss_engine=loss_engine,
+            optimizer=optimizer,
+            checkpointer=checkpointer,
+            logger=logger,
+        )
+        results = engine.train(epochs=1, device=torch.device("cpu"))
+        assert "best_val_loss" in results
+        assert np.isfinite(results["best_val_loss"])
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def test_training_engine_contract_mismatch_fails_fast() -> None:
