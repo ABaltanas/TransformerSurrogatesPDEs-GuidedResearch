@@ -181,6 +181,16 @@ class TrainingEngine:
         total_batches = len(dataloader)
         amp_enabled = self.use_amp and device.type == "cuda"
 
+
+        """
+        raw_batch:
+            dict[str, torch.Tensor | dict[str, torch.Tensor]]:
+                - 7 of its 8 keys ("geo", "surf_query_pos", "vol_query_pos", "params",
+                "time_params", "coords_initial", "die_boundary_raw") map directly to
+                str -> torch.Tensor.
+                - 1 key ("targets") is a sub-dictionary dict[str, torch.Tensor]
+                (containing "surf_data", "vol_data", and "displacements").
+        """
         for batch_idx, raw_batch in enumerate(dataloader, start=1):
             # Transfer tensor batch to hardware device
             batch = self._transfer_batch_to_device(raw_batch, device)

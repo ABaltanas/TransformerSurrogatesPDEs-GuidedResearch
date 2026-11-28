@@ -69,66 +69,69 @@ class SMARTBatchLoader(BatchLoader):
         """
         batch_size = len(samples)
 
-        # 1. Stack raw arrays across samples
-        raw_die_list = [np.asarray(s["die_boundary"], dtype=np.float32) for s in samples]
-        raw_x0_list = [np.asarray(s["coords_initial"], dtype=np.float32) for s in samples]
-        raw_u_list = [np.asarray(s["displacements"], dtype=np.float32) for s in samples]
+        # 1. Take all B sample dicts of the batch (e.g. 64), extract each field
+        #    ('die_boundary', 'coords_initial', 'displacements'), and stack them
+        #    into separate float32 arrays of shape (B, ...).
 
-        stacked_die = np.stack(raw_die_list, axis=0)  # (B, 101, 2)
-        stacked_x0 = np.stack(raw_x0_list, axis=0)    # (B, 101, 31, 2)
-        stacked_u = np.stack(raw_u_list, axis=0)      # (B, 101, 31, 2)
+        raw_dieBoundary_list = [np.asarray(s["die_boundary"], dtype=np.float32) for s in samples]       #       raw_dieBoundary_list  = [ array(101, 2), array(101, 2), ..., array(101, 2) ]
+        raw_initialCoord_list = [np.asarray(s["coords_initial"], dtype=np.float32) for s in samples]    #       raw_initialCoord_list = [ array(101, 31, 2), ..., array(101, 31, 2) ]
+        raw_displacement_list = [np.asarray(s["displacements"], dtype=np.float32) for s in samples]     #       raw_displacement_list = [ array(101, 31, 2), ..., array(101, 31, 2) ]                
 
-        # 2. Normalize spatial coordinates to [0, 1] using global bounding box
-        norm_die = (stacked_die - self.min_pos) / self.pos_span
+        stacked_dieBoundary = np.stack(raw_dieBoundary_list, axis=0)  # (B, 101, 2)
+        stacked_coordinates = np.stack(raw_initialCoord_list, axis=0)    # (B, 101, 31, 2)
+        stacked_displacement = np.stack(raw_displacement_list, axis=0)      # (B, 101, 31, 2)
 
-        # Surface partition: Top boundary nodes (y ≈ 15mm, index y = -1)
-        # Shape: (B, 101, 2)
-        raw_surf_x0 = stacked_x0[:, :, -1, :]
-        norm_surf_x0 = (raw_surf_x0 - self.min_pos) / self.pos_span
+        # 2. Normalize spatial coordinates to [0, 1] using global bounding box (applied to norm_dieBoundary, norm_surface_coordinates, norm_volume_coordinates)
+        norm_dieBoundary = (stacked_dieBoundary - self.min_pos) / self.pos_span
 
-        # Volume partition: Remaining interior continuum nodes (indices y < -1)
-        # Shape: (B, 101, 30, 2) -> flatten to (B, 3030, 2)
-        raw_vol_x0 = stacked_x0[:, :, :-1, :].reshape(batch_size, -1, 2)
-        norm_vol_x0 = (raw_vol_x0 - self.min_pos) / self.pos_span
+            # Surface partition: Top boundary nodes (y ≈ 15mm, index y = -1)
+            # Shape: (B, 101, 2)
+        raw_surface_coordinates = stacked_coordinates[:, :, -1, :]
+        norm_surface_coordinates = (raw_surface_coordinates - self.min_pos) / self.pos_span
+
+            # Volume partition: Remaining interior continuum nodes (indices y < -1)
+            # Shape: (B, 101, 30, 2) -> flatten to (B, 3030, 2)
+        raw_volume_coordinates = stacked_coordinates[:, :, :-1, :].reshape(batch_size, -1, 2)
+        norm_volume_coordinates = (raw_volume_coordinates - self.min_pos) / self.pos_span
 
         # 3. Extract and standardize targets
         # Surface target:
         if self.surface_channels == 1:
             # Vertical displacement u_y only along contacting boundary (B, 101, 1)
-            raw_surf_u = stacked_u[:, :, -1, 1:2]
+            raw_surface_displacement = stacked_displacement[:, :, -1, 1:2]
         else:
             # Full displacement vector (u_x, u_y) along contacting boundary (B, 101, 2)
-            raw_surf_u = stacked_u[:, :, -1, :]
+            raw_surface_displacement = stacked_displacement[:, :, -1, :]
 
         # Volume target: Full displacement vector (u_x, u_y) in the interior (B, 3030, 2)
-        raw_vol_u = stacked_u[:, :, :-1, :].reshape(batch_size, -1, 2)
+        raw_volume_displacement = stacked_displacement[:, :, :-1, :].reshape(batch_size, -1, 2)
 
         if self.stats is not None and "displacements" in self.stats:
-            u_stats = self.stats["displacements"]["per_channel"]
-            u_mean = np.array(u_stats["mean"], dtype=np.float32)
-            u_std = np.array(u_stats["std"], dtype=np.float32)
+            displacement_stats = self.stats["displacements"]["per_channel"]
+            displacement_mean = np.array(displacement_stats["mean"], dtype=np.float32)
+            displacement_std = np.array(displacement_stats["std"], dtype=np.float32)
 
             if self.surface_channels == 1:
-                std_surf_u = (raw_surf_u - u_mean[1]) / (u_std[1] + 1e-8)
+                std_surface_displacement = (raw_surface_displacement - displacement_mean[1]) / (displacement_std[1] + 1e-8)
             else:
-                std_surf_u = (raw_surf_u - u_mean) / (u_std + 1e-8)
-            std_vol_u = (raw_vol_u - u_mean) / (u_std + 1e-8)
+                std_surface_displacement = (raw_surface_displacement - displacement_mean) / (displacement_std + 1e-8)
+            std_volume_displacement = (raw_volume_displacement - displacement_mean) / (displacement_std + 1e-8)
         else:
-            std_surf_u = raw_surf_u
-            std_vol_u = raw_vol_u
+            std_surface_displacement = raw_surface_displacement
+            std_volume_displacement = raw_volume_displacement
 
         # 4. Convert all prepared arrays to PyTorch tensors
         batch_dict: Dict[str, Any] = {
-            "geo": torch.from_numpy(norm_die.astype(np.float32)),
-            "surf_query_pos": torch.from_numpy(norm_surf_x0.astype(np.float32)),
-            "vol_query_pos": torch.from_numpy(norm_vol_x0.astype(np.float32)),
+            "geo": torch.from_numpy(norm_dieBoundary.astype(np.float32)),
+            "surf_query_pos": torch.from_numpy(norm_surface_coordinates.astype(np.float32)),
+            "vol_query_pos": torch.from_numpy(norm_volume_coordinates.astype(np.float32)),
             "targets": {
-                "surf_data": torch.from_numpy(std_surf_u.astype(np.float32)),
-                "vol_data": torch.from_numpy(std_vol_u.astype(np.float32)),
-                "displacements": torch.from_numpy(stacked_u.astype(np.float32)),
+                "surf_data": torch.from_numpy(std_surface_displacement.astype(np.float32)),
+                "vol_data": torch.from_numpy(std_volume_displacement.astype(np.float32)),
+                "displacements": torch.from_numpy(stacked_displacement.astype(np.float32)),
             },
-            "coords_initial": torch.from_numpy(stacked_x0.astype(np.float32)),
-            "die_boundary_raw": torch.from_numpy(stacked_die.astype(np.float32)),
+            "coords_initial": torch.from_numpy(stacked_coordinates.astype(np.float32)),
+            "die_boundary_raw": torch.from_numpy(stacked_dieBoundary.astype(np.float32)),
         }
 
         # 5. Extract optional conditioning parameter vector (e.g. normalized time t in [0, 1])
