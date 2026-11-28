@@ -18,7 +18,8 @@ from src.evaluation.interfaces import (
     TrainingHistoryAnalyzer,
 )
 from src.evaluation.training_history import TrainingTelemetryAnalyzer
-from src.training.interfaces import ModelWrapper
+from src.training.contracts import SurfVolBatch
+from src.training.interfaces import BatchLoader, ModelWrapper
 
 
 class EvaluationEngine:
@@ -64,7 +65,7 @@ class EvaluationEngine:
         self,
         model: Any,
         checkpoint_path: Optional[Path],
-        test_loader: DataLoader,
+        batch_loader: BatchLoader,
         stats_path: Path,
         output_dir: Optional[Path] = None,
         device: torch.device = torch.device("cpu"),
@@ -80,8 +81,9 @@ class EvaluationEngine:
             The neural operator module (nn.Module) or ModelWrapper instance.
         checkpoint_path : Optional[Path]
             Path to the saved checkpoint file to load. If None, uses existing weights.
-        test_loader : DataLoader
-            DataLoader wrapping the test partition.
+        batch_loader : BatchLoader
+            DataModule-style loader owning the test DataLoader, batch contract,
+            and output field reconstruction.
         stats_path : Path
             Path to statistical_data.json.
         output_dir : Optional[Path], default=None
@@ -99,13 +101,43 @@ class EvaluationEngine:
         -------
         Dict[str, Any]
             Comprehensive evaluation results dictionary.
+
+        Raises
+        ------
+        TypeError
+            If ``model`` is a ``ModelWrapper`` whose ``EXPECTED_BATCH_TYPE`` is
+            incompatible with ``batch_loader.BATCH_TYPE``.
+        ValueError
+            If ``batch_loader`` does not have a test split configured.
         """
+        # 0. Fail-fast contract validation (symmetric with TrainingEngine)
+        if isinstance(model, ModelWrapper):
+            actual_batch_type = getattr(batch_loader, "BATCH_TYPE", None)
+            expected_batch_type = getattr(model, "EXPECTED_BATCH_TYPE", None)
+            if not isinstance(actual_batch_type, type) or not isinstance(
+                expected_batch_type,
+                type,
+            ):
+                raise TypeError(
+                    f"BatchLoader ({type(batch_loader).__name__}) and ModelWrapper "
+                    f"({type(model).__name__}) must define valid type attributes "
+                    "'BATCH_TYPE' and 'EXPECTED_BATCH_TYPE'."
+                )
+            if not issubclass(actual_batch_type, expected_batch_type):
+                raise TypeError(
+                    f"Incompatible batch contract: {type(batch_loader).__name__} produces "
+                    f"'{actual_batch_type.__name__}', but "
+                    f"{type(model).__name__} expects "
+                    f"'{expected_batch_type.__name__}'."
+                )
+
+        test_loader = batch_loader.get_test_loader()
+
         resolved_output_dir = (
             Path(output_dir) if output_dir is not None else Path("results") / "TrainingAnalysis"
         )
         resolved_output_dir.mkdir(parents=True, exist_ok=True)
         output_dir = resolved_output_dir
-
 
         # 1. Load trained checkpoint weights if path provided
         if checkpoint_path is not None:
@@ -116,8 +148,13 @@ class EvaluationEngine:
             torch_module = model.get_torch_module() if isinstance(model, ModelWrapper) else model
             torch_module.load_state_dict(checkpoint["model_state_dict"])
 
-        # 2. Execute deterministic inference on the test partition
-        raw_predictions = self.runner.predict(model, test_loader, device)
+        # 2. Execute deterministic inference and output reconstruction on test partition
+        raw_predictions = self.runner.predict(
+            model,
+            test_loader,
+            device,
+            batch_loader=batch_loader,
+        )
 
         # 3. Ingest normalization statistics
         with open(stats_path, "r", encoding="utf-8") as f:
@@ -228,18 +265,60 @@ class EvaluationEngine:
         all_u = []
         all_die = []
         for batch in test_loader:
-            if "coords_initial" in batch:
-                x0_tensor = batch["coords_initial"]
-                all_x0.append(x0_tensor.cpu().numpy() if isinstance(x0_tensor, torch.Tensor) else x0_tensor)
-            if "die_boundary_raw" in batch:
-                die_tensor = batch["die_boundary_raw"]
-                all_die.append(die_tensor.cpu().numpy() if isinstance(die_tensor, torch.Tensor) else die_tensor)
-            elif "die_boundary" in batch:
-                die_tensor = batch["die_boundary"]
-                all_die.append(die_tensor.cpu().numpy() if isinstance(die_tensor, torch.Tensor) else die_tensor)
-            if "targets" in batch and "displacements" in batch["targets"]:
-                u_tensor = batch["targets"]["displacements"]
-                all_u.append(u_tensor.cpu().numpy() if isinstance(u_tensor, torch.Tensor) else u_tensor)
+            if isinstance(batch, SurfVolBatch):
+                x0_tensor = batch.metadata.get("coords_initial")
+                if x0_tensor is not None:
+                    all_x0.append(
+                        x0_tensor.cpu().numpy()
+                        if isinstance(x0_tensor, torch.Tensor)
+                        else x0_tensor
+                    )
+                die_tensor = batch.metadata.get(
+                    "die_boundary_raw",
+                    batch.metadata.get("die_boundary"),
+                )
+                if die_tensor is not None:
+                    all_die.append(
+                        die_tensor.cpu().numpy()
+                        if isinstance(die_tensor, torch.Tensor)
+                        else die_tensor
+                    )
+                u_tensor = batch.targets.get("displacements")
+                if u_tensor is not None:
+                    all_u.append(
+                        u_tensor.cpu().numpy()
+                        if isinstance(u_tensor, torch.Tensor)
+                        else u_tensor
+                    )
+            elif isinstance(batch, dict):
+                if "coords_initial" in batch:
+                    x0_tensor = batch["coords_initial"]
+                    all_x0.append(
+                        x0_tensor.cpu().numpy()
+                        if isinstance(x0_tensor, torch.Tensor)
+                        else x0_tensor
+                    )
+                if "die_boundary_raw" in batch:
+                    die_tensor = batch["die_boundary_raw"]
+                    all_die.append(
+                        die_tensor.cpu().numpy()
+                        if isinstance(die_tensor, torch.Tensor)
+                        else die_tensor
+                    )
+                elif "die_boundary" in batch:
+                    die_tensor = batch["die_boundary"]
+                    all_die.append(
+                        die_tensor.cpu().numpy()
+                        if isinstance(die_tensor, torch.Tensor)
+                        else die_tensor
+                    )
+                if "targets" in batch and "displacements" in batch["targets"]:
+                    u_tensor = batch["targets"]["displacements"]
+                    all_u.append(
+                        u_tensor.cpu().numpy()
+                        if isinstance(u_tensor, torch.Tensor)
+                        else u_tensor
+                    )
 
         x0_arr = np.concatenate(all_x0, axis=0) if all_x0 else np.zeros((1, 101, 31, 2))
         u_arr = np.concatenate(all_u, axis=0) if all_u else np.zeros((1, 101, 31, 2))

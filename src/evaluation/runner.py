@@ -1,13 +1,14 @@
 """Batch execution runner for deterministic model evaluation."""
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+
 import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from src.evaluation.interfaces import InferenceRunner
-from src.training.interfaces import ModelWrapper
+from src.training.interfaces import BatchLoader, ModelWrapper
 
 
 class BatchedInferenceRunner(InferenceRunner):
@@ -21,6 +22,7 @@ class BatchedInferenceRunner(InferenceRunner):
         model: Any,
         dataloader: DataLoader,
         device: torch.device,
+        batch_loader: Optional[BatchLoader] = None,
     ) -> Dict[str, np.ndarray]:
         """Run batch inference on the test dataset under evaluation conditions.
 
@@ -32,6 +34,9 @@ class BatchedInferenceRunner(InferenceRunner):
             DataLoader wrapping the test dataset partition.
         device : torch.device
             Hardware target device (e.g. cuda:0 or cpu).
+        batch_loader : Optional[BatchLoader], default=None
+            Optional BatchLoader used to invoke ``reconstruct_predictions`` on
+            each batch output.
 
         Returns
         -------
@@ -65,6 +70,10 @@ class BatchedInferenceRunner(InferenceRunner):
                         out = model(batch)
                     preds = out if isinstance(out, dict) else {"displacements": out}
 
+                # Reconstruct model-native outputs into canonical dataset fields
+                if batch_loader is not None:
+                    preds = batch_loader.reconstruct_predictions(preds, batch)
+
                 for k, v in preds.items():
                     if isinstance(v, torch.Tensor):
                         arr = v.detach().cpu().numpy()
@@ -80,11 +89,11 @@ class BatchedInferenceRunner(InferenceRunner):
         return aggregated
 
     def _transfer_to_device(self, batch: Any, device: torch.device) -> Any:
-        """Recursively send tensors within nested dictionary/list batches to target device."""
-        if isinstance(batch, torch.Tensor):
+        """Transfer typed batch contracts or nested tensor containers to target device."""
+        if hasattr(batch, "to") and callable(batch.to):
             return batch.to(device)
-        elif isinstance(batch, dict):
+        if isinstance(batch, dict):
             return {k: self._transfer_to_device(v, device) for k, v in batch.items()}
-        elif isinstance(batch, list):
+        if isinstance(batch, list):
             return [self._transfer_to_device(v, device) for v in batch]
         return batch

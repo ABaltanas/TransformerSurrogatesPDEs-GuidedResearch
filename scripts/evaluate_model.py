@@ -26,7 +26,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import Dataset
 
 # Ensure repository root is on sys.path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -42,7 +42,7 @@ from src.evaluation import (
     PlasticityMetricsCalculator,
     StatisticalDenormalizer,
 )
-from src.training.batch_loaders import SMARTBatchLoader
+from src.training.batch_loaders import DieDatasetSurfVolBatchLoader
 from src.training.wrappers.smart_wrapper import SMARTModelWrapper
 
 
@@ -576,16 +576,15 @@ def main() -> None:
     with open(stats_path, "r", encoding="utf-8") as f:
         stats = json.load(f)
 
-    # 4. Create Test Partition DataLoader
+    # 4. Create Test Partition DataLoader via DieDatasetSurfVolBatchLoader
     test_dataset = PlasticityPartitionDataset(test_npz_path)
-    batch_loader = SMARTBatchLoader(stats=stats)
-    test_loader = DataLoader(
-        test_dataset,
+    batch_loader = DieDatasetSurfVolBatchLoader(
+        test_samples=test_dataset,
         batch_size=args.batch_size,
-        shuffle=False,
-        collate_fn=batch_loader.loadDataset,
+        stats=stats,
         num_workers=0,
     )
+    test_loader = batch_loader.get_test_loader()
     print(f"Loaded Test Partition:    {len(test_dataset)} instances ({len(test_loader)} batches)")
 
     # Auto-detect parameter conditioning
@@ -634,7 +633,7 @@ def main() -> None:
     summary = engine.evaluate(
         model=model_wrapper,
         checkpoint_path=checkpoint_path,
-        test_loader=test_loader,
+        batch_loader=batch_loader,
         stats_path=stats_path,
         output_dir=output_dir,
         device=device,
@@ -647,7 +646,12 @@ def main() -> None:
     if not args.no_plots:
         print("Generating displacement contour comparison plots...")
         test_npz_data = np.load(test_npz_path)
-        raw_predictions = engine.runner.predict(model_wrapper, test_loader, device)
+        raw_predictions = engine.runner.predict(
+            model_wrapper,
+            test_loader,
+            device,
+            batch_loader=batch_loader,
+        )
         targets_dict, initial_mesh, die_contours = engine._extract_ground_truth(
             test_loader=test_loader,
             test_npz_path=test_npz_path,

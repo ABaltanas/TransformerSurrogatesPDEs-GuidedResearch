@@ -7,10 +7,13 @@ and report generation.
 
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
+
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
+
+from src.training.interfaces import BatchLoader
 
 
 class InferenceRunner(ABC):
@@ -22,6 +25,7 @@ class InferenceRunner(ABC):
         model: Any,
         dataloader: DataLoader,
         device: torch.device,
+        batch_loader: Optional[BatchLoader] = None,
     ) -> Dict[str, np.ndarray]:
         """Execute deterministic inference across all batches in the DataLoader.
 
@@ -33,6 +37,9 @@ class InferenceRunner(ABC):
             DataLoader wrapping the test dataset partition.
         device : torch.device
             Hardware target device (e.g. cuda:0 or cpu).
+        batch_loader : Optional[BatchLoader], default=None
+            Optional BatchLoader used to reconstruct model-native predictions
+            into canonical dataset fields via ``reconstruct_predictions``.
 
         Returns
         -------
@@ -133,7 +140,7 @@ class BenchmarkProfiler(ABC):
     def profile_inference(
         self,
         model: Any,
-        sample_batch: Dict[str, Any],
+        sample_batch: Any,
         device: torch.device,
         fem_reference_time_s: float = 120.0,
     ) -> Dict[str, float]:
@@ -143,8 +150,8 @@ class BenchmarkProfiler(ABC):
         ----------
         model : Any
             The neural network module or ModelWrapper to benchmark.
-        sample_batch : Dict[str, Any]
-            A representative input batch.
+        sample_batch : Any
+            A representative input batch contract or tensor dictionary.
         device : torch.device
             Evaluation hardware device.
         fem_reference_time_s : float, default=120.0

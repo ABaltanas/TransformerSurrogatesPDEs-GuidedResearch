@@ -18,32 +18,35 @@ In our **2D elastoplastic forging benchmark**, the physical domain consists of:
 * A deformable workpiece discretized into an orthogonal mesh of $101 \times 31 = 3131$ nodes (30 interior rows = 3030 volume nodes, and 1 top contact boundary row = 101 surface nodes).
 * A full 2D displacement field tensor of shape `(B, 101, 31, 2)`.
 
-[`SMARTModelWrapper`](file:///home/arturobaltanas/University/GuidedResearch/src/training/wrappers/smart_wrapper.py#L23) bridges this gap:
+[`SMARTModelWrapper`](file:///home/arturobaltanas/University/GuidedResearch/src/training/wrappers/smart_wrapper.py#L23) bridges this gap while staying **100% dataset-agnostic**:
 * It **instantiates and initializes** the underlying `SMART` PyTorch model.
-* It **unpacks and routes** batch tensors (`geo`, `surf_query_pos`, `vol_query_pos`, and conditioning `params`) into `SMART.forward(...)`.
-* It **reconstructs** the partitioned outputs (`surf_pred` and `vol_pred`) back into the unified 4D continuum displacement tensor `(B, 101, 31, 2)`.
+* It **unpacks and routes** typed `SurfVolBatch` tensors (`geo`, `surf_query_pos`, `vol_query_pos`, and conditioning `params`) into `SMART.forward(...)`.
+* It **returns native partitioned predictions** (`surf_pred` and `vol_pred`); dataset-specific reconstruction back into `(B, nx, ny, 2)` is delegated to `DieDatasetSurfVolBatchLoader.reconstruct_predictions(...)` (orchestrated by `TrainingEngine` and `BatchedInferenceRunner`).
 * It **exposes** the raw `torch.nn.Module` via `get_torch_module()` for optimizer registration and checkpoint serialization.
 
 ```mermaid
 flowchart TD
-    subgraph Inputs["Batch Loader (SMARTBatchLoader)"]
-        GEO["geo: (B, 101, 2)<br>Rigid Die Profile"]
-        SURF_Q["surf_query_pos: (B, 101, 2)<br>Top Boundary Nodes"]
-        VOL_Q["vol_query_pos: (B, 3030, 2)<br>Continuum Interior Nodes"]
-        PARAMS["params: (B, cond_dim)<br>Optional Time/Material Vector"]
+    subgraph Inputs["Batch Contract (SurfVolBatch via DieDatasetSurfVolBatchLoader)"]
+        GEO["batch.geo: (B, N_geo, D)<br>Boundary Geometry Point Cloud"]
+        SURF_Q["batch.surf_query_pos: (B, N_surf, D)<br>Surface Query Nodes"]
+        VOL_Q["batch.vol_query_pos: (B, N_vol, D)<br>Volume Query Nodes"]
+        PARAMS["batch.params: (B, cond_dim)<br>Optional Time/Material Vector"]
     end
 
     subgraph Wrapper["SMARTModelWrapper.forward()"]
         UNPACK["Unpack & Reshape Params<br>(B, 1, cond_dim)"]
         SMART_CORE["SMART PyTorch Model<br>(Encoder -> Latent Geometry -> Decoder)"]
-        SPLIT_OUT["Split Predictions:<br>y_hat_surf: (B, 101, C_surf)<br>y_hat_vol: (B, 3030, C_vol)"]
-        RECON["_reconstruct_displacement_field()<br>Reshape & Stitch (3030 -> 101x30) + (101x1)"]
+        SPLIT_OUT["Native Predictions:<br>y_hat_surf: (B, N_surf, C_surf)<br>y_hat_vol: (B, N_vol, C_vol)"]
     end
 
-    subgraph Outputs["Standardized Output Dictionary"]
-        OUT_SURF["surf_pred: (B, 101, C_surf)"]
-        OUT_VOL["vol_pred: (B, 3030, C_vol)"]
-        OUT_DISP["displacements: (B, 101, 31, 2)"]
+    subgraph Reconstruct["DieDatasetSurfVolBatchLoader.reconstruct_predictions()"]
+        RECON["_reconstruct_surf_vol()<br>Dynamic (nx, ny) reshape & stitch"]
+    end
+
+    subgraph Outputs["Canonical Output Dictionary"]
+        OUT_SURF["surf_pred: (B, N_surf, C_surf)"]
+        OUT_VOL["vol_pred: (B, N_vol, C_vol)"]
+        OUT_DISP["displacements: (B, nx, ny, 2)"]
     end
 
     GEO --> UNPACK
@@ -52,9 +55,9 @@ flowchart TD
     PARAMS --> UNPACK
     UNPACK --> SMART_CORE
     SMART_CORE --> SPLIT_OUT
-    SPLIT_OUT --> RECON
     SPLIT_OUT --> OUT_SURF
     SPLIT_OUT --> OUT_VOL
+    SPLIT_OUT --> RECON
     RECON --> OUT_DISP
 ```
 
@@ -134,19 +137,21 @@ Below is the direct correspondence between each configuration parameter in `smar
 
 ### Signature
 ```python
-def forward(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+EXPECTED_BATCH_TYPE = SurfVolBatch
+
+def forward(self, batch: SurfVolBatch) -> Dict[str, torch.Tensor]:
 ```
 
-### Input Batch Arguments (`batch`)
+### Input Batch Contract (`SurfVolBatch`)
 
-The `batch` dictionary is provided by [`SMARTBatchLoader`](file:///home/arturobaltanas/University/GuidedResearch/src/training/batch_loaders.py#L15) and contains the following tensors:
+The typed [`SurfVolBatch`](file:///home/arturobaltanas/University/GuidedResearch/src/training/contracts.py) dataclass is produced by [`DieDatasetSurfVolBatchLoader`](file:///home/arturobaltanas/University/GuidedResearch/src/training/batch_loaders.py) (subclass of `SurfVolBatchLoader`) and provides the following attributes:
 
-| Dictionary Key | Tensor Shape | Data Type | Value Range | Description |
+| Attribute | Tensor Shape | Data Type | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| **`"geo"`** | `(B, 101, 2)` | `torch.float32` | $[0, 1]$ | Spatial coordinates of the rigid die boundary contour, normalized using global domain bounds. |
-| **`"surf_query_pos"`** | `(B, 101, 2)` | `torch.float32` | $[0, 1]$ | Spatial coordinates of the top boundary workpiece nodes ($y \approx 15.0$ mm), normalized to $[0, 1]$. |
-| **`"vol_query_pos"`** | `(B, 3030, 2)` | `torch.float32` | $[0, 1]$ | Spatial coordinates of the interior continuum workpiece nodes ($101 \times 30 = 3030$), normalized to $[0, 1]$. |
-| **`"params"`** *(optional)* | `(B, cond_dim)` or `(B, 1, cond_dim)` | `torch.float32` | Arbitrary / $[0, 1]$ | Optional global conditioning parameters (e.g. time $t$). If provided as 2D `(B, cond_dim)`, the wrapper automatically unsqueezes to `(B, 1, cond_dim)` to broadcast over all spatial query points. |
+| **`batch.geo`** | `(B, 101, 2)` | `torch.float32` | $[0, 1]$ | Spatial coordinates of the rigid die boundary contour, normalized using global domain bounds. |
+| **`batch.surf_query_pos`** | `(B, 101, 2)` | `torch.float32` | $[0, 1]$ | Spatial coordinates of the top boundary workpiece nodes ($y \approx 15.0$ mm), normalized to $[0, 1]$. |
+| **`batch.vol_query_pos`** | `(B, 3030, 2)` | `torch.float32` | $[0, 1]$ | Spatial coordinates of the interior continuum workpiece nodes ($101 \times 30 = 3030$), normalized to $[0, 1]$. |
+| **`batch.params`** *(optional)* | `(B, cond_dim)` or `(B, 1, cond_dim)` | `torch.float32` | Arbitrary / $[0, 1]$ | Optional global conditioning parameters (e.g. time $t$). If provided as 2D `(B, cond_dim)`, the wrapper automatically unsqueezes to `(B, 1, cond_dim)` to broadcast over all spatial query points. |
 
 ### Execution Pipeline
 
@@ -184,13 +189,12 @@ The `batch` dictionary is provided by [`SMARTBatchLoader`](file:///home/arturoba
 
 ## 4. Output After Executing `forward`
 
-The `forward()` method returns a dictionary containing **three PyTorch tensors**:
+The `forward()` method returns a dictionary containing **two native PyTorch tensors** (dataset-agnostic):
 
 ```python
 return {
     "surf_pred": y_hat_surf,
     "vol_pred": y_hat_vol,
-    "displacements": full_displacements,
 }
 ```
 
@@ -198,54 +202,10 @@ return {
 
 | Key | Tensor Shape | Data Type | Target Domain / Channels | Description & Consumer |
 | :--- | :--- | :--- | :--- | :--- |
-| **`"surf_pred"`** | `(B, 101, C_surf)` | `torch.float32` | $C_{\text{surf}} \in \{1, 2\}$ | Raw predictions on the contact surface query nodes. Evaluated directly by [`RelativeL2LossEngine`](file:///home/arturobaltanas/University/GuidedResearch/src/training/losses.py#L10) against target `targets["surf_data"]`. |
-| **`"vol_pred"`** | `(B, 3030, C_vol)` | `torch.float32` | $C_{\text{vol}} = 2$ | Raw predictions on the interior continuum query nodes. Evaluated directly by [`RelativeL2LossEngine`](file:///home/arturobaltanas/University/GuidedResearch/src/training/losses.py#L10) against target `targets["vol_data"]`. |
-| **`"displacements"`** | `(B, 101, 31, 2)` | `torch.float32` | Full 2D vector field $(u_x, u_y)$ across $101 \times 31$ mesh | Reconstructed, unified displacement field across all $3131$ workpiece nodes. Consumed by contact penetration penalty losses, [`EvaluationEngine`](file:///home/arturobaltanas/University/GuidedResearch/src/evaluation/engine.py#L24), physical denormalizers, and visualization scripts. |
+| **`"surf_pred"`** | `(B, N_surf, C_surf)` | `torch.float32` | $C_{\text{surf}} \in \{1, 2\}$ | Native SMART predictions on surface query nodes. Evaluated directly by [`RelativeL2LossEngine`](file:///home/arturobaltanas/University/GuidedResearch/src/training/losses.py#L10) against `targets["surf_data"]`. |
+| **`"vol_pred"`** | `(B, N_vol, C_vol)` | `torch.float32` | $C_{\text{vol}} = 2$ | Native SMART predictions on volume query nodes. Evaluated directly by [`RelativeL2LossEngine`](file:///home/arturobaltanas/University/GuidedResearch/src/training/losses.py#L10) against `targets["vol_data"]`. |
 
-### The Field Reconstruction Algorithm (`_reconstruct_displacement_field`)
-
-The 2D forging mesh is structured as $101$ horizontal nodes by $31$ vertical nodes:
-* The first $30$ vertical rows ($y \in [0, 29]$) correspond to interior continuum nodes ($101 \times 30 = 3030$).
-* The top vertical row ($y = 30$, index `-1`) corresponds to the contact boundary surface ($101 \times 1 = 101$).
-
-```text
-  y = 30  [Top Surface Boundary]      -------------------- (101 nodes, C_surf)
-  y = 29  [Interior Continuum Layer]   ....................
-  ...     ...
-  y = 0   [Bottom Fixed Boundary]      .................... (101 x 30 = 3030 nodes, C_vol)
-                                        x = 0  ...  x = 100
-```
-
-The reconstruction executes the following steps:
-
-1. **Volume Reshaping:**
-   Reshapes `vol_pred` from flattened query shape `(B, 3030, C_vol)` into 3D grid format:
-   ```python
-   vol_mesh = vol_pred.reshape(batch_size, 101, 30, -1)  # (B, 101, 30, 2)
-   ```
-
-2. **Surface Channel Adaptation:**
-   * If `surface_channels == 2`: Adds mesh height dimension:
-     ```python
-     surf_mesh = surf_pred.unsqueeze(2)  # (B, 101, 1, 2)
-     ```
-   * If `surface_channels == 1` (vertical displacement $u_y$ only): Zero-fills horizontal displacement $u_x$ and concatenates:
-     ```python
-     surf_ux = torch.zeros((batch_size, 101, 1, 1), device=device, dtype=surf_pred.dtype)
-     surf_uy = surf_pred.unsqueeze(2)  # (B, 101, 1, 1)
-     surf_mesh = torch.cat([surf_ux, surf_uy], dim=-1)  # (B, 101, 1, 2)
-     ```
-   * If `surface_channels > 2`: Slices the first two displacement components:
-     ```python
-     surf_mesh = surf_pred[:, :, :2].unsqueeze(2)  # (B, 101, 1, 2)
-     ```
-
-3. **Unified Concatenation:**
-   Concatenates interior volume and top surface along the vertical $y$-dimension ($dim=2$):
-   ```python
-   full_u = torch.cat([vol_mesh[:, :, :, :2], surf_mesh[:, :, :, :2]], dim=2)
-   # Shape: (B, 101, 30 + 1, 2) = (B, 101, 31, 2)
-   ```
+> **Field Reconstruction Delegation:** Reconstructing the unified `(B, nx, ny, 2)` `"displacements"` mesh tensor is delegated to [`DieDatasetSurfVolBatchLoader.reconstruct_predictions`](file:///home/arturobaltanas/University/GuidedResearch/src/training/batch_loaders.py) (via `_reconstruct_surf_vol`), invoked automatically by `TrainingEngine` and `BatchedInferenceRunner`.
 
 ---
 
@@ -325,25 +285,32 @@ model_wrapper = SMARTModelWrapper(config=smart_config)
 
 ```python
 import torch
+from src.training.contracts import SurfVolBatch
 from src.training.wrappers.smart_wrapper import SMARTModelWrapper
 
-wrapper = SMARTModelWrapper()
+wrapper = SMARTModelWrapper(config={"parameter_channels": 1})
 
-# Synthetic batch matching SMARTBatchLoader output
+# Synthetic batch matching SurfVolBatch contract
 batch_size = 4
-batch = {
-    "geo": torch.rand(batch_size, 101, 2),
-    "surf_query_pos": torch.rand(batch_size, 101, 2),
-    "vol_query_pos": torch.rand(batch_size, 3030, 2),
-    "params": torch.rand(batch_size, 1),
-}
+batch = SurfVolBatch(
+    geo=torch.rand(batch_size, 101, 2),
+    surf_query_pos=torch.rand(batch_size, 101, 2),
+    vol_query_pos=torch.rand(batch_size, 3030, 2),
+    params=torch.rand(batch_size, 1),
+)
 
-# Execute forward
+# Execute forward (native Surf/Vol outputs)
 predictions = wrapper.forward(batch)
 
-print("surf_pred shape:    ", predictions["surf_pred"].shape)     # torch.Size([4, 101, 2])
-print("vol_pred shape:     ", predictions["vol_pred"].shape)      # torch.Size([4, 3030, 2])
-print("displacements shape:", predictions["displacements"].shape)  # torch.Size([4, 101, 31, 2])
+print("surf_pred shape:", predictions["surf_pred"].shape)  # torch.Size([4, 101, 2])
+print("vol_pred shape: ", predictions["vol_pred"].shape)   # torch.Size([4, 3030, 2])
+
+# Reconstruct full 2D displacement mesh via DieDatasetSurfVolBatchLoader
+from src.training.batch_loaders import DieDatasetSurfVolBatchLoader
+
+loader = DieDatasetSurfVolBatchLoader()
+reconstructed = loader.reconstruct_predictions(predictions, batch)
+print("displacements shape:", reconstructed["displacements"].shape)  # torch.Size([4, 101, 31, 2])
 ```
 
 ---
@@ -351,8 +318,9 @@ print("displacements shape:", predictions["displacements"].shape)  # torch.Size(
 ## 7. Related Components and References
 
 * [`SMARTModelWrapper` Implementation](file:///home/arturobaltanas/University/GuidedResearch/src/training/wrappers/smart_wrapper.py)
-* [`ModelWrapper` Interface](file:///home/arturobaltanas/University/GuidedResearch/src/training/interfaces.py#L35-L68)
-* [`SMARTBatchLoader` Implementation](file:///home/arturobaltanas/University/GuidedResearch/src/training/batch_loaders.py#L15)
+* [`SurfVolBatch` Contract](file:///home/arturobaltanas/University/GuidedResearch/src/training/contracts.py)
+* [`ModelWrapper` Interface](file:///home/arturobaltanas/University/GuidedResearch/src/training/interfaces.py)
+* [`DieDatasetSurfVolBatchLoader` Implementation](file:///home/arturobaltanas/University/GuidedResearch/src/training/batch_loaders.py)
 * [`Training Architecture Document`](file:///home/arturobaltanas/University/GuidedResearch/doc/arquitecture/training_architecture.md)
 * [`SMART Model Architecture and Adaptation Guide`](file:///home/arturobaltanas/University/GuidedResearch/doc/studies/smart_model_architecture_and_dataset_adaptation.md)
 * [`Core SMART PyTorch Module`](file:///home/arturobaltanas/University/GuidedResearch/external/smart/smart/models/smart/smart.py#L436)

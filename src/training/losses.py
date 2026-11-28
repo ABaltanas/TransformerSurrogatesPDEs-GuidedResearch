@@ -1,9 +1,11 @@
 """Loss engines for surrogate model training and physical constraint enforcement."""
 
-from typing import Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
+
 import torch
 import torch.nn as nn
 
+from src.training.contracts import SurfVolBatch
 from src.training.interfaces import LossEngine
 
 
@@ -23,7 +25,7 @@ class RelativeL2LossEngine(LossEngine):
         self,
         predictions: Dict[str, torch.Tensor],
         targets: Dict[str, torch.Tensor],
-        batch: Dict[str, torch.Tensor],
+        batch: Any,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """Compute relative L2 loss for predictions against targets.
 
@@ -36,8 +38,8 @@ class RelativeL2LossEngine(LossEngine):
             Dictionary containing model predictions ('surf_pred', 'vol_pred', 'displacements').
         targets : Dict[str, torch.Tensor]
             Dictionary containing ground-truth targets ('surf_data', 'vol_data', 'displacements').
-        batch : Dict[str, torch.Tensor]
-            Complete input batch dictionary.
+        batch : Any
+            Complete input batch contract or dictionary.
 
         Returns
         -------
@@ -92,7 +94,7 @@ class MSELossEngine(LossEngine):
         self,
         predictions: Dict[str, torch.Tensor],
         targets: Dict[str, torch.Tensor],
-        batch: Dict[str, torch.Tensor],
+        batch: Any,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """Compute mean squared error loss."""
         pred_u = predictions["displacements"]
@@ -128,20 +130,28 @@ class CompositePhysicsLossEngine(LossEngine):
         self,
         predictions: Dict[str, torch.Tensor],
         targets: Dict[str, torch.Tensor],
-        batch: Dict[str, torch.Tensor],
+        batch: Any,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """Compute combined empirical and physical penalty loss."""
         base_loss, components = self.base_engine.compute(predictions, targets, batch)
 
+        coords_x0: Optional[torch.Tensor] = None
+        die_raw: Optional[torch.Tensor] = None
+
+        if isinstance(batch, SurfVolBatch):
+            coords_x0 = batch.metadata.get("coords_initial")
+            die_raw = batch.metadata.get("die_boundary_raw")
+        elif isinstance(batch, dict):
+            coords_x0 = batch.get("coords_initial")
+            die_raw = batch.get("die_boundary_raw")
+
         # Check if coordinates and die contour are present for penetration calculation
-        if "coords_initial" in batch and "die_boundary_raw" in batch:
-            coords_x0 = batch["coords_initial"]        # (B, 101, 31, 2)
-            die_raw = batch["die_boundary_raw"]        # (B, 101, 2)
-            pred_u = predictions["displacements"]      # (B, 101, 31, 2)
+        if coords_x0 is not None and die_raw is not None:
+            pred_u = predictions["displacements"]  # (B, 101, 31, 2)
 
             # Top surface deformed coordinates (y = -1)
-            surf_x0 = coords_x0[:, :, -1, :]           # (B, 101, 2)
-            surf_u = pred_u[:, :, -1, :]               # (B, 101, 2)
+            surf_x0 = coords_x0[:, :, -1, :]  # (B, 101, 2)
+            surf_u = pred_u[:, :, -1, :]  # (B, 101, 2)
             surf_y_pred = surf_x0[:, :, 1] + surf_u[:, :, 1]
             die_y = die_raw[:, :, 1]
 

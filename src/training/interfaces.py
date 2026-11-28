@@ -6,28 +6,210 @@ loss calculation, optimization, checkpoint persistence, and telemetry logging.
 
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple, Union
+
 import numpy as np
 import torch
 import torch.nn as nn
+from torch.utils.data import DataLoader, Dataset
+
+SampleCollection = Union[Dataset[Any], Sequence[Dict[str, Any]]]
 
 
 class BatchLoader(ABC):
-    """Abstract interface for preparing and collating model-specific tensor batches."""
+    """Abstract DataModule-style owner of DataLoader splits and batch collation.
 
-    @abstractmethod
-    def loadDataset(self, samples: Sequence[Dict[str, np.ndarray]]) -> Dict[str, torch.Tensor]:
-        """Convert a sequence of raw sample dictionaries into a batched tensor dictionary.
+    Subclasses declare the produced batch contract via ``BATCH_TYPE`` and
+    implement ``_collate_batch`` to convert raw sample dictionaries into the
+    target batch representation.
+
+    Parameters
+    ----------
+    train_samples : Optional[SampleCollection], default=None
+        Training split as a sequence of sample dicts or PyTorch Dataset.
+    val_samples : Optional[SampleCollection], default=None
+        Validation split as a sequence of sample dicts or PyTorch Dataset.
+    test_samples : Optional[SampleCollection], default=None
+        Test split as a sequence of sample dicts or PyTorch Dataset.
+    batch_size : int, default=32
+        Number of samples per mini-batch.
+    num_workers : int, default=0
+        Number of worker subprocesses used by PyTorch DataLoader.
+    pin_memory : bool, default=False
+        If True, DataLoader copies CPU tensors into page-locked memory.
+    drop_last : bool, default=False
+        If True, drop the last incomplete batch for the training loader.
+    """
+
+    BATCH_TYPE: ClassVar[type] = object
+
+    def __init__(
+        self,
+        train_samples: Optional[SampleCollection] = None,
+        val_samples: Optional[SampleCollection] = None,
+        test_samples: Optional[SampleCollection] = None,
+        batch_size: int = 32,
+        num_workers: int = 0,
+        pin_memory: bool = False,
+        drop_last: bool = False,
+    ) -> None:
+        self._batch_size: int = int(batch_size)
+        self._num_workers: int = int(num_workers)
+        self._pin_memory: bool = bool(pin_memory)
+        self._drop_last: bool = bool(drop_last)
+
+        self._train_loader: Optional[DataLoader[Any]] = (
+            self._build_loader(
+                train_samples,
+                shuffle=True,
+                drop_last=self._drop_last,
+            )
+            if train_samples is not None
+            else None
+        )
+        self._val_loader: Optional[DataLoader[Any]] = (
+            self._build_loader(val_samples, shuffle=False, drop_last=False)
+            if val_samples is not None
+            else None
+        )
+        self._test_loader: Optional[DataLoader[Any]] = (
+            self._build_loader(test_samples, shuffle=False, drop_last=False)
+            if test_samples is not None
+            else None
+        )
+
+    def get_train_loader(self) -> DataLoader[Any]:
+        """Return the configured PyTorch DataLoader for the training split.
+
+        Returns
+        -------
+        DataLoader[Any]
+            Shuffled DataLoader bound to ``self._collate_batch``.
+
+        Raises
+        ------
+        ValueError
+            If ``train_samples`` was not provided at initialization.
+        """
+        if self._train_loader is None:
+            raise ValueError(
+                "Training split was not provided to BatchLoader "
+                "(train_samples is None)."
+            )
+        return self._train_loader
+
+    def get_val_loader(self) -> DataLoader[Any]:
+        """Return the configured PyTorch DataLoader for the validation split.
+
+        Returns
+        -------
+        DataLoader[Any]
+            Deterministic DataLoader bound to ``self._collate_batch``.
+
+        Raises
+        ------
+        ValueError
+            If ``val_samples`` was not provided at initialization.
+        """
+        if self._val_loader is None:
+            raise ValueError(
+                "Validation split was not provided to BatchLoader "
+                "(val_samples is None)."
+            )
+        return self._val_loader
+
+    def get_test_loader(self) -> DataLoader[Any]:
+        """Return the configured PyTorch DataLoader for the test split.
+
+        Returns
+        -------
+        DataLoader[Any]
+            Deterministic DataLoader bound to ``self._collate_batch``.
+
+        Raises
+        ------
+        ValueError
+            If ``test_samples`` was not provided at initialization.
+        """
+        if self._test_loader is None:
+            raise ValueError(
+                "Test split was not provided to BatchLoader "
+                "(test_samples is None)."
+            )
+        return self._test_loader
+
+    def reconstruct_predictions(
+        self,
+        predictions: Dict[str, torch.Tensor],
+        batch: Optional[Any] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Reconstruct model-native outputs into canonical dataset field tensors.
+
+        Default identity pass-through for loaders whose models operate directly
+        on the canonical dataset layout (e.g., grid-based models using
+        ``StandardBatchLoader``). Subclasses that partition spatial domains
+        during collation override this method to invert the partition while
+        preserving PyTorch autograd graphs.
 
         Parameters
         ----------
-        samples : Sequence[Dict[str, np.ndarray]]
-            List of sample dictionaries retrieved from partition archives (.npz).
+        predictions : Dict[str, torch.Tensor]
+            Raw prediction tensors produced by ``ModelWrapper.forward``.
+        batch : Optional[Any], default=None
+            Corresponding input batch contract providing shape or metadata context.
 
         Returns
         -------
         Dict[str, torch.Tensor]
-            Dictionary of batched PyTorch tensors formatted for the target architecture.
+            Prediction dictionary augmented with canonical reconstructed fields.
+        """
+        return predictions
+
+    def _build_loader(
+        self,
+        samples: SampleCollection,
+        shuffle: bool,
+        drop_last: bool = False,
+    ) -> DataLoader[Any]:
+        """Construct a PyTorch DataLoader wired to ``self._collate_batch``.
+
+        Parameters
+        ----------
+        samples : SampleCollection
+            Sequence of sample dicts or PyTorch Dataset.
+        shuffle : bool
+            Whether to shuffle sample indices each epoch.
+        drop_last : bool, default=False
+            Whether to drop the trailing incomplete batch.
+
+        Returns
+        -------
+        DataLoader[Any]
+            Configured PyTorch DataLoader instance.
+        """
+        return DataLoader(
+            samples,  # type: ignore[arg-type]
+            batch_size=self._batch_size,
+            shuffle=shuffle,
+            collate_fn=self._collate_batch,
+            num_workers=self._num_workers,
+            pin_memory=self._pin_memory,
+            drop_last=drop_last,
+        )
+
+    @abstractmethod
+    def _collate_batch(self, samples: Sequence[Dict[str, Any]]) -> Any:
+        """Collate a sequence of raw sample dictionaries into a batch contract.
+
+        Parameters
+        ----------
+        samples : Sequence[Dict[str, Any]]
+            List of sample dictionaries drawn by the PyTorch DataLoader.
+
+        Returns
+        -------
+        Any
+            Collated batch conforming to ``self.BATCH_TYPE``.
         """
         pass
 
@@ -35,23 +217,27 @@ class BatchLoader(ABC):
 class ModelWrapper(ABC):
     """Abstract interface wrapping neural operator architectures.
 
-    Houses and manages the neural network instance, isolating model-specific forward
-    signatures and standardizing output tensor representations.
+    Houses and manages the neural network instance, declares the expected batch
+    contract via ``EXPECTED_BATCH_TYPE``, isolates model-specific forward
+    signatures, and standardizes output tensor representations.
     """
 
+    EXPECTED_BATCH_TYPE: ClassVar[type] = object
+
     @abstractmethod
-    def forward(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    def forward(self, batch: Any) -> Dict[str, torch.Tensor]:
         """Execute the forward pass of the underlying neural network.
 
         Parameters
         ----------
-        batch : Dict[str, torch.Tensor]
-            Batched input tensors prepared by a BatchLoader.
+        batch : Any
+            Batched input contract conforming to ``EXPECTED_BATCH_TYPE``.
 
         Returns
         -------
         Dict[str, torch.Tensor]
-            Standardized predictions dictionary containing predicted fields (e.g. displacements).
+            Standardized predictions dictionary containing predicted fields
+            (e.g., ``displacements``).
         """
         pass
 
@@ -75,7 +261,7 @@ class LossEngine(ABC):
         self,
         predictions: Dict[str, torch.Tensor],
         targets: Dict[str, torch.Tensor],
-        batch: Dict[str, torch.Tensor],
+        batch: Any,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """Compute the scalar backpropagation loss and individual component breakdowns.
 
@@ -85,14 +271,16 @@ class LossEngine(ABC):
             Predicted tensors produced by a ModelWrapper.
         targets : Dict[str, torch.Tensor]
             Ground-truth target tensors from the batch.
-        batch : Dict[str, torch.Tensor]
-            The full input batch dictionary (providing boundary conditions or geometry if needed).
+        batch : Any
+            The full input batch contract or dictionary (providing boundary
+            conditions or geometry metadata if needed).
 
         Returns
         -------
         Tuple[torch.Tensor, Dict[str, float]]
             - Backpropagatable scalar loss tensor.
-            - Dictionary of individual loss components formatted as scalar floats for logging.
+            - Dictionary of individual loss components formatted as scalar floats
+              for logging.
         """
         pass
 

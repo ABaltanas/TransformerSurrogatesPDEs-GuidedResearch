@@ -8,10 +8,15 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import Dataset
 
-from src.training.batch_loaders import SMARTBatchLoader, StandardBatchLoader
+from src.training.batch_loaders import (
+    DieDatasetSurfVolBatchLoader,
+    StandardBatchLoader,
+    SurfVolBatchLoader,
+)
 from src.training.checkpoints import TorchCheckpointHandler
+from src.training.contracts import SurfVolBatch
 from src.training.engine import TrainingEngine
 from src.training.loggers import CliProgressMonitor, JsonMetricsLogger
 from src.training.losses import (
@@ -64,53 +69,169 @@ class DummyPlasticityDataset(Dataset):
         }
 
 
-def test_smart_batch_loader() -> None:
-    """Test SMARTBatchLoader collating and normalizing samples."""
+def test_die_dataset_surf_vol_batch_loader() -> None:
+    """Test DieDatasetSurfVolBatchLoader collating and normalizing into SurfVolBatch."""
     dataset = DummyPlasticityDataset(num_samples=2)
-    loader = SMARTBatchLoader()
-    batch = loader.loadDataset([dataset[0], dataset[1]])
+    loader = DieDatasetSurfVolBatchLoader(train_samples=dataset, batch_size=2)
+    assert issubclass(type(loader), SurfVolBatchLoader)
+    assert loader.BATCH_TYPE is SurfVolBatch
 
-    assert "geo" in batch
-    assert "surf_query_pos" in batch
-    assert "vol_query_pos" in batch
-    assert "targets" in batch
+    batch = next(iter(loader.get_train_loader()))
+    assert isinstance(batch, SurfVolBatch)
+    assert batch.batch_size == 2
 
     # Check tensor shapes
-    assert batch["geo"].shape == (2, 101, 2)
-    assert batch["surf_query_pos"].shape == (2, 101, 2)
-    assert batch["vol_query_pos"].shape == (2, 3030, 2)
-    assert batch["targets"]["surf_data"].shape == (2, 101, 2)
-    assert batch["targets"]["vol_data"].shape == (2, 3030, 2)
-    assert batch["targets"]["displacements"].shape == (2, 101, 31, 2)
+    assert batch.geo.shape == (2, 101, 2)
+    assert batch.surf_query_pos.shape == (2, 101, 2)
+    assert batch.vol_query_pos.shape == (2, 3030, 2)
+    assert batch.params is None
+    assert batch.targets["surf_data"].shape == (2, 101, 2)
+    assert batch.targets["vol_data"].shape == (2, 3030, 2)
+    assert batch.targets["displacements"].shape == (2, 101, 31, 2)
+    assert batch.metadata["coords_initial"].shape == (2, 101, 31, 2)
+    assert batch.metadata["die_boundary_raw"].shape == (2, 101, 2)
 
     # Check normalization to [0, 1] range
-    assert batch["geo"].min() >= -0.1
-    assert batch["geo"].max() <= 1.1
+    assert batch.geo.min() >= -0.1
+    assert batch.geo.max() <= 1.1
 
 
-def test_smart_batch_loader_with_time_params() -> None:
-    """Test SMARTBatchLoader correctly extracts and tensors time_params."""
+def test_die_dataset_batch_loader_with_time_params() -> None:
+    """Test DieDatasetSurfVolBatchLoader correctly extracts and tensors time_params."""
     dataset = DummyPlasticityDataset(num_samples=2)
     sample_0 = dict(dataset[0])
     sample_0["time_params"] = np.array([0.5], dtype=np.float32)
     sample_1 = dict(dataset[1])
     sample_1["time_params"] = np.array([1.0], dtype=np.float32)
 
-    loader = SMARTBatchLoader()
-    batch = loader.loadDataset([sample_0, sample_1])
+    loader = DieDatasetSurfVolBatchLoader(
+        test_samples=[sample_0, sample_1],
+        batch_size=2,
+    )
+    batch = next(iter(loader.get_test_loader()))
 
-    assert "params" in batch
-    assert "time_params" in batch
-    assert batch["params"].shape == (2, 1)
-    assert batch["params"][0, 0].item() == pytest.approx(0.5)
-    assert batch["params"][1, 0].item() == pytest.approx(1.0)
+    assert isinstance(batch, SurfVolBatch)
+    assert batch.params is not None
+    assert batch.params.shape == (2, 1)
+    assert batch.params[0, 0].item() == pytest.approx(0.5)
+    assert batch.params[1, 0].item() == pytest.approx(1.0)
+
+
+def test_surf_vol_batch_to_device() -> None:
+    """Test SurfVolBatch.to(device) transfers all tensor fields cleanly."""
+    device = torch.device("cpu")
+    batch_with_params = SurfVolBatch(
+        geo=torch.randn(3, 101, 2),
+        surf_query_pos=torch.randn(3, 101, 2),
+        vol_query_pos=torch.randn(3, 3030, 2),
+        params=torch.randn(3, 1),
+        targets={"surf_data": torch.randn(3, 101, 2), "vol_data": torch.randn(3, 3030, 2)},
+        metadata={"coords_initial": torch.randn(3, 101, 31, 2)},
+    )
+    moved = batch_with_params.to(device)
+    assert isinstance(moved, SurfVolBatch)
+    assert moved.batch_size == 3
+    assert moved.geo.device == device
+    assert moved.surf_query_pos.device == device
+    assert moved.vol_query_pos.device == device
+    assert moved.params is not None and moved.params.device == device
+    assert moved.targets["surf_data"].device == device
+    assert moved.metadata["coords_initial"].device == device
+
+    batch_no_params = SurfVolBatch(
+        geo=torch.randn(2, 101, 2),
+        surf_query_pos=torch.randn(2, 101, 2),
+        vol_query_pos=torch.randn(2, 3030, 2),
+    )
+    moved_no_params = batch_no_params.to(device)
+    assert moved_no_params.params is None
+    assert moved_no_params.batch_size == 2
+
+
+def test_batch_loader_missing_splits_raise_value_error() -> None:
+    """Test BatchLoader getters raise ValueError when a split was not supplied."""
+    dataset = DummyPlasticityDataset(num_samples=2)
+    train_only = DieDatasetSurfVolBatchLoader(train_samples=dataset, batch_size=2)
+    assert train_only.get_train_loader() is not None
+    with pytest.raises(ValueError, match="Validation split was not provided"):
+        train_only.get_val_loader()
+    with pytest.raises(ValueError, match="Test split was not provided"):
+        train_only.get_test_loader()
+
+    test_only = DieDatasetSurfVolBatchLoader(test_samples=dataset, batch_size=2)
+    assert test_only.get_test_loader() is not None
+    with pytest.raises(ValueError, match="Training split was not provided"):
+        test_only.get_train_loader()
+
+
+def test_die_dataset_loader_numerical_equivalence() -> None:
+    """Verify normalize-first-then-slice matches legacy slice-first-then-normalize math."""
+    dataset = DummyPlasticityDataset(num_samples=2)
+    samples = [dataset[0], dataset[1]]
+    min_pos = np.array([-50.0, 0.0], dtype=np.float32)
+    max_pos = np.array([1.0, 27.0], dtype=np.float32)
+    pos_span = max_pos - min_pos
+    stats = {
+        "displacements": {
+            "per_channel": {
+                "mean": [-0.091467, -0.607186],
+                "std": [1.920111, 0.988352],
+            }
+        }
+    }
+
+    for use_stats in (None, stats):
+        for surface_channels in (1, 2):
+            loader = DieDatasetSurfVolBatchLoader(
+                test_samples=samples,
+                batch_size=2,
+                stats=use_stats,
+                surface_channels=surface_channels,
+            )
+            batch = next(iter(loader.get_test_loader()))
+
+            # Legacy slice-first-then-normalize reference computation
+            stacked_die = np.stack([s["die_boundary"] for s in samples], axis=0).astype(np.float32)
+            stacked_x0 = np.stack([s["coords_initial"] for s in samples], axis=0).astype(np.float32)
+            stacked_u = np.stack([s["displacements"] for s in samples], axis=0).astype(np.float32)
+
+            ref_geo = (stacked_die - min_pos) / pos_span
+            ref_surf_pos = (stacked_x0[:, :, -1, :] - min_pos) / pos_span
+            ref_vol_pos = (stacked_x0[:, :, :-1, :].reshape(2, -1, 2) - min_pos) / pos_span
+
+            raw_surf_u = (
+                stacked_u[:, :, -1, 1:2]
+                if surface_channels == 1
+                else stacked_u[:, :, -1, :]
+            )
+            raw_vol_u = stacked_u[:, :, :-1, :].reshape(2, -1, 2)
+
+            if use_stats is not None:
+                mean = np.array(use_stats["displacements"]["per_channel"]["mean"], dtype=np.float32)
+                std = np.array(use_stats["displacements"]["per_channel"]["std"], dtype=np.float32)
+                if surface_channels == 1:
+                    ref_surf_u = (raw_surf_u - mean[1]) / (std[1] + 1e-8)
+                else:
+                    ref_surf_u = (raw_surf_u - mean) / (std + 1e-8)
+                ref_vol_u = (raw_vol_u - mean) / (std + 1e-8)
+            else:
+                ref_surf_u = raw_surf_u
+                ref_vol_u = raw_vol_u
+
+            assert np.allclose(batch.geo.numpy(), ref_geo, atol=1e-6)
+            assert np.allclose(batch.surf_query_pos.numpy(), ref_surf_pos, atol=1e-6)
+            assert np.allclose(batch.vol_query_pos.numpy(), ref_vol_pos, atol=1e-6)
+            assert np.allclose(batch.targets["surf_data"].numpy(), ref_surf_u, atol=1e-6)
+            assert np.allclose(batch.targets["vol_data"].numpy(), ref_vol_u, atol=1e-6)
+            assert np.allclose(batch.targets["displacements"].numpy(), stacked_u, atol=1e-6)
 
 
 def test_standard_batch_loader() -> None:
     """Test StandardBatchLoader preserves full grid structure."""
     dataset = DummyPlasticityDataset(num_samples=2)
-    loader = StandardBatchLoader()
-    batch = loader.loadDataset([dataset[0], dataset[1]])
+    loader = StandardBatchLoader(test_samples=dataset, batch_size=2)
+    assert loader.BATCH_TYPE is dict
+    batch = next(iter(loader.get_test_loader()))
 
     assert batch["coords_initial"].shape == (2, 101, 31, 2)
     assert batch["die_boundary"].shape == (2, 101, 2)
@@ -150,14 +271,37 @@ def test_composite_physics_loss_engine() -> None:
     die_raw = torch.zeros((b, nx, 2), dtype=torch.float32)
     die_raw[:, :, 1] = 20.0
 
-    batch = {
+    # 1. Verify with typed SurfVolBatch metadata
+    surf_vol_batch = SurfVolBatch(
+        geo=torch.zeros((b, nx, 2), dtype=torch.float32),
+        surf_query_pos=torch.zeros((b, nx, 2), dtype=torch.float32),
+        vol_query_pos=torch.zeros((b, nx * (ny - 1), 2), dtype=torch.float32),
+        targets={"displacements": true_u},
+        metadata={
+            "coords_initial": coords_x0,
+            "die_boundary_raw": die_raw,
+        },
+    )
+    loss_sv, components_sv = engine.compute(
+        {"displacements": pred_u},
+        {"displacements": true_u},
+        surf_vol_batch,
+    )
+    assert components_sv["loss_contact"] > 0.0
+    assert loss_sv.item() > 0.0
+
+    # 2. Verify dict fallback compatibility
+    dict_batch = {
         "coords_initial": coords_x0,
         "die_boundary_raw": die_raw,
     }
-
-    loss, components = engine.compute({"displacements": pred_u}, {"displacements": true_u}, batch)
-    assert components["loss_contact"] > 0.0
-    assert loss.item() > 0.0
+    loss_dict, components_dict = engine.compute(
+        {"displacements": pred_u},
+        {"displacements": true_u},
+        dict_batch,
+    )
+    assert components_dict["loss_contact"] == pytest.approx(components_sv["loss_contact"])
+    assert loss_dict.item() == pytest.approx(loss_sv.item())
 
 
 def test_optimizer_and_checkpoint_handler() -> None:
@@ -193,10 +337,10 @@ def test_optimizer_and_checkpoint_handler() -> None:
 
 
 def test_smart_model_wrapper() -> None:
-    """Test SMARTModelWrapper initialization, forward pass, and output reconstruction."""
+    """Test SMARTModelWrapper forward pass returns native partitioned outputs."""
     dataset = DummyPlasticityDataset(num_samples=2)
-    loader = SMARTBatchLoader()
-    batch = loader.loadDataset([dataset[0], dataset[1]])
+    loader = DieDatasetSurfVolBatchLoader(test_samples=dataset, batch_size=2)
+    batch = next(iter(loader.get_test_loader()))
 
     # Lightweight test config
     config = {
@@ -211,15 +355,182 @@ def test_smart_model_wrapper() -> None:
     }
 
     wrapper = SMARTModelWrapper(config=config)
+    assert wrapper.EXPECTED_BATCH_TYPE is SurfVolBatch
     assert isinstance(wrapper.get_torch_module(), nn.Module)
 
     predictions = wrapper.forward(batch)
-    assert "surf_pred" in predictions
-    assert "vol_pred" in predictions
-    assert "displacements" in predictions
+    assert set(predictions.keys()) == {"surf_pred", "vol_pred"}
+    assert predictions["surf_pred"].shape == (2, 101, 2)
+    assert predictions["vol_pred"].shape == (2, 3030, 2)
 
-    # Verify reconstructed full mesh shape (B, 101, 31, 2)
-    assert predictions["displacements"].shape == (2, 101, 31, 2)
+    # Reconstruct full mesh via BatchLoader
+    reconstructed = loader.reconstruct_predictions(predictions, batch)
+    assert "surf_pred" in reconstructed
+    assert "vol_pred" in reconstructed
+    assert reconstructed["displacements"].shape == (2, 101, 31, 2)
+
+
+def test_reconstruct_predictions_dynamic_shapes_and_channels() -> None:
+    """Test DieDatasetSurfVolBatchLoader._reconstruct_surf_vol across grid sizes and channels."""
+    # 1. Non-standard 21x11 mesh with surface_channels=2 (both with batch and batch=None)
+    b, nx, ny = 3, 21, 11
+    loader_2ch = DieDatasetSurfVolBatchLoader(surface_channels=2)
+    surf_pred = torch.ones((b, nx, 2), dtype=torch.float32) * 5.0
+    vol_pred = torch.ones((b, nx * (ny - 1), 2), dtype=torch.float32) * 2.0
+    mock_batch = SurfVolBatch(
+        geo=torch.zeros((b, nx, 2)),
+        surf_query_pos=torch.zeros((b, nx, 2)),
+        vol_query_pos=torch.zeros((b, nx * (ny - 1), 2)),
+        metadata={"coords_initial": torch.zeros((b, nx, ny, 2))},
+    )
+
+    out_with_batch = loader_2ch.reconstruct_predictions(
+        {"surf_pred": surf_pred, "vol_pred": vol_pred},
+        batch=mock_batch,
+    )
+    out_no_batch = loader_2ch.reconstruct_predictions(
+        {"surf_pred": surf_pred, "vol_pred": vol_pred},
+        batch=None,
+    )
+    assert out_with_batch["displacements"].shape == (b, nx, ny, 2)
+    assert torch.allclose(out_with_batch["displacements"], out_no_batch["displacements"])
+    assert torch.allclose(out_with_batch["displacements"][:, :, -1, :], surf_pred)
+    assert torch.allclose(
+        out_with_batch["displacements"][:, :, :-1, :],
+        vol_pred.reshape(b, nx, ny - 1, 2),
+    )
+
+    # 2. surface_channels=1 zero-fills u_x along the top surface
+    loader_1ch = DieDatasetSurfVolBatchLoader(surface_channels=1)
+    surf_pred_1ch = torch.ones((b, nx, 1), dtype=torch.float32) * -3.0
+    out_1ch = loader_1ch.reconstruct_predictions(
+        {"surf_pred": surf_pred_1ch, "vol_pred": vol_pred},
+        batch=mock_batch,
+    )
+    assert out_1ch["displacements"].shape == (b, nx, ny, 2)
+    assert torch.all(out_1ch["displacements"][:, :, -1, 0] == 0.0)
+    assert torch.all(out_1ch["displacements"][:, :, -1, 1] == -3.0)
+
+    # 3. Non-divisible volume length without metadata raises ValueError
+    bad_vol = torch.zeros((b, nx * (ny - 1) + 1, 2), dtype=torch.float32)
+    with pytest.raises(ValueError, match="not divisible"):
+        loader_2ch.reconstruct_predictions(
+            {"surf_pred": surf_pred, "vol_pred": bad_vol},
+            batch=None,
+        )
+
+
+def test_reconstruct_predictions_preserves_autograd() -> None:
+    """Verify gradients backpropagate through reconstructed displacements to surf/vol."""
+    loader = DieDatasetSurfVolBatchLoader(surface_channels=2)
+    surf_pred = torch.randn((2, 11, 2), requires_grad=True)
+    vol_pred = torch.randn((2, 11 * 5, 2), requires_grad=True)
+
+    reconstructed = loader.reconstruct_predictions(
+        {"surf_pred": surf_pred, "vol_pred": vol_pred},
+        batch=None,
+    )
+    loss = reconstructed["displacements"].pow(2).sum()
+    loss.backward()
+
+    assert surf_pred.grad is not None and surf_pred.grad.abs().sum().item() > 0.0
+    assert vol_pred.grad is not None and vol_pred.grad.abs().sum().item() > 0.0
+
+
+def test_standard_batch_loader_reconstruct_passthrough() -> None:
+    """Verify StandardBatchLoader inherits identity pass-through reconstruct_predictions."""
+    loader = StandardBatchLoader()
+    preds = {"displacements": torch.randn((2, 101, 31, 2))}
+    out = loader.reconstruct_predictions(preds)
+    assert out is preds
+
+
+def test_training_engine_with_composite_physics_loss() -> None:
+    """Verify TrainingEngine reconstructs displacements for CompositePhysicsLossEngine."""
+    temp_dir = Path(tempfile.mkdtemp(prefix="test_physics_loss_engine_"))
+    try:
+        dataset = DummyPlasticityDataset(num_samples=4)
+        loader = DieDatasetSurfVolBatchLoader(
+            train_samples=dataset,
+            val_samples=dataset,
+            batch_size=2,
+        )
+        config = {
+            "spatial_dim": 2,
+            "surface_channels": 2,
+            "volume_channels": 2,
+            "latent_dim": 16,
+            "latent_geometry_points": 8,
+            "subsampled_geometry_points": 16,
+            "num_encoder_decoder_blocks": 1,
+            "num_heads": 2,
+        }
+        wrapper = SMARTModelWrapper(config=config)
+        loss_engine = CompositePhysicsLossEngine(lambda_contact=0.5)
+        optimizer = StandardOptimizer.create_adamw(
+            wrapper.get_torch_module().parameters(),
+            lr=1e-3,
+            epochs=1,
+        )
+        checkpointer = TorchCheckpointHandler(checkpoint_dir=temp_dir, keep_last_n=1)
+        logger = CliProgressMonitor(batch_size=2)
+
+        engine = TrainingEngine(
+            model_wrapper=wrapper,
+            batch_loader=loader,
+            loss_engine=loss_engine,
+            optimizer=optimizer,
+            checkpointer=checkpointer,
+            logger=logger,
+        )
+        results = engine.train(epochs=1, device=torch.device("cpu"))
+        assert "best_val_loss" in results
+        assert np.isfinite(results["best_val_loss"])
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def test_training_engine_contract_mismatch_fails_fast() -> None:
+    """Test TrainingEngine raises TypeError immediately on incompatible batch contract."""
+    temp_dir = Path(tempfile.mkdtemp(prefix="test_contract_mismatch_"))
+    try:
+        dataset = DummyPlasticityDataset(num_samples=2)
+        incompatible_loader = StandardBatchLoader(
+            train_samples=dataset,
+            val_samples=dataset,
+            batch_size=2,
+        )
+        config = {
+            "spatial_dim": 2,
+            "surface_channels": 2,
+            "volume_channels": 2,
+            "latent_dim": 16,
+            "latent_geometry_points": 8,
+            "subsampled_geometry_points": 16,
+            "num_encoder_decoder_blocks": 1,
+            "num_heads": 2,
+        }
+        wrapper = SMARTModelWrapper(config=config)
+        loss_engine = RelativeL2LossEngine()
+        optimizer = StandardOptimizer.create_adamw(
+            wrapper.get_torch_module().parameters(),
+            lr=1e-3,
+            epochs=1,
+        )
+        checkpointer = TorchCheckpointHandler(checkpoint_dir=temp_dir, keep_last_n=1)
+        logger = CliProgressMonitor(batch_size=2)
+
+        with pytest.raises(TypeError, match="Incompatible batch contract"):
+            TrainingEngine(
+                model_wrapper=wrapper,
+                batch_loader=incompatible_loader,
+                loss_engine=loss_engine,
+                optimizer=optimizer,
+                checkpointer=checkpointer,
+                logger=logger,
+            )
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def test_training_engine_end_to_end() -> None:
@@ -227,10 +538,11 @@ def test_training_engine_end_to_end() -> None:
     temp_dir = Path(tempfile.mkdtemp())
     try:
         dataset = DummyPlasticityDataset(num_samples=4)
-        loader = SMARTBatchLoader()
-
-        train_dataloader = DataLoader(dataset, batch_size=2, collate_fn=loader.loadDataset)
-        val_dataloader = DataLoader(dataset, batch_size=2, collate_fn=loader.loadDataset)
+        loader = DieDatasetSurfVolBatchLoader(
+            train_samples=dataset,
+            val_samples=dataset,
+            batch_size=2,
+        )
 
         config = {
             "spatial_dim": 2,
@@ -259,8 +571,6 @@ def test_training_engine_end_to_end() -> None:
         )
 
         results = engine.train(
-            train_loader=train_dataloader,
-            val_loader=val_dataloader,
             epochs=2,
             device=torch.device("cpu"),
         )
@@ -278,10 +588,11 @@ def test_training_engine_amp_integration() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     try:
         dataset = DummyPlasticityDataset(num_samples=4)
-        loader = SMARTBatchLoader()
-
-        train_dataloader = DataLoader(dataset, batch_size=2, collate_fn=loader.loadDataset)
-        val_dataloader = DataLoader(dataset, batch_size=2, collate_fn=loader.loadDataset)
+        loader = DieDatasetSurfVolBatchLoader(
+            train_samples=dataset,
+            val_samples=dataset,
+            batch_size=2,
+        )
 
         config = {
             "spatial_dim": 2,
@@ -313,8 +624,6 @@ def test_training_engine_amp_integration() -> None:
         )
 
         results = engine.train(
-            train_loader=train_dataloader,
-            val_loader=val_dataloader,
             epochs=2,
             device=device,
         )
@@ -332,10 +641,11 @@ def test_training_engine_resume() -> None:
     device = torch.device("cpu")
     try:
         dataset = DummyPlasticityDataset(num_samples=4)
-        loader = SMARTBatchLoader()
-
-        train_dataloader = DataLoader(dataset, batch_size=2, collate_fn=loader.loadDataset)
-        val_dataloader = DataLoader(dataset, batch_size=2, collate_fn=loader.loadDataset)
+        loader = DieDatasetSurfVolBatchLoader(
+            train_samples=dataset,
+            val_samples=dataset,
+            batch_size=2,
+        )
 
         config = {
             "spatial_dim": 2,
@@ -367,8 +677,6 @@ def test_training_engine_resume() -> None:
         )
 
         results_phase1 = engine.train(
-            train_loader=train_dataloader,
-            val_loader=val_dataloader,
             epochs=2,
             device=device,
         )
@@ -401,8 +709,6 @@ def test_training_engine_resume() -> None:
         )
 
         results_phase2 = engine_resumed.train(
-            train_loader=train_dataloader,
-            val_loader=val_dataloader,
             epochs=4,
             device=device,
             start_epoch=loaded_payload["epoch"] + 1,
@@ -551,9 +857,11 @@ def test_training_engine_early_stopping_integration() -> None:
     temp_dir = Path(tempfile.mkdtemp(prefix="test_early_stopping_"))
     try:
         dataset = DummyPlasticityDataset(num_samples=4)
-        loader = SMARTBatchLoader()
-        train_dataloader = DataLoader(dataset, batch_size=2, collate_fn=loader.loadDataset)
-        val_dataloader = DataLoader(dataset, batch_size=2, collate_fn=loader.loadDataset)
+        loader = DieDatasetSurfVolBatchLoader(
+            train_samples=dataset,
+            val_samples=dataset,
+            batch_size=2,
+        )
 
         config = {
             "spatial_dim": 2,
@@ -588,8 +896,6 @@ def test_training_engine_early_stopping_integration() -> None:
         )
 
         results = engine.train(
-            train_loader=train_dataloader,
-            val_loader=val_dataloader,
             epochs=10,
             device=torch.device("cpu"),
         )

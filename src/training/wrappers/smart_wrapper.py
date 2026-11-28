@@ -2,7 +2,8 @@
 
 from pathlib import Path
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, ClassVar, Dict, Optional
+
 import torch
 import torch.nn as nn
 
@@ -17,15 +18,15 @@ try:
 except ImportError:
     SMART = None  # Fallback if external submodule is uninitialized
 
+from src.training.contracts import SurfVolBatch
 from src.training.interfaces import ModelWrapper
 
 
 class SMARTModelWrapper(ModelWrapper):
-    """Wrapper encapsulating the SMART architecture for 2D elastoplastic forging.
+    """Dataset-agnostic wrapper encapsulating the SMART surrogate architecture.
 
-    Initializes the SMART model, handles keyword argument unpacking during the forward
-    pass, and reconstructs the full 2D displacement field tensor from partitioned
-    surface and volume predictions.
+    Consumes typed ``SurfVolBatch`` contracts, unpacks SMART forward arguments,
+    and returns native partitioned surface and volume prediction tensors.
 
     Parameters
     ----------
@@ -33,6 +34,8 @@ class SMARTModelWrapper(ModelWrapper):
         Hyperparameter configuration dictionary for SMART. Default values align with
         the 2D plasticity benchmark (spatial_dim=2, latent_dim=128, etc.).
     """
+
+    EXPECTED_BATCH_TYPE: ClassVar[type] = SurfVolBatch
 
     def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
         if SMART is None:
@@ -56,7 +59,7 @@ class SMARTModelWrapper(ModelWrapper):
         self.dropout = float(cfg.get("dropout", 0.0))
 
         # 1. Instantiate the deep learning model instance
-        self.model = SMART(
+        self._model = SMART(
             spatial_dim=self.spatial_dim,
             surface_channels=self.surface_channels,
             volume_channels=self.volume_channels,
@@ -69,95 +72,40 @@ class SMARTModelWrapper(ModelWrapper):
             pos_scale_factor=self.pos_scale_factor,
             dropout=self.dropout,
         )
-        self.model.initialize_weights()
+        self._model.initialize_weights()
 
-    def forward(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
-        """Execute forward pass through SMART and reconstruct full displacement field.
+    def forward(self, batch: SurfVolBatch) -> Dict[str, torch.Tensor]:
+        """Execute forward pass through SMART and return native partitioned outputs.
 
         Parameters
         ----------
-        batch : Dict[str, torch.Tensor]
-            Batch dictionary containing 'geo', 'surf_query_pos', 'vol_query_pos',
-            and optional 'params'.
+        batch : SurfVolBatch
+            Typed surface/volume batch contract carrying ``geo``,
+            ``surf_query_pos``, ``vol_query_pos``, and optional ``params``.
 
         Returns
         -------
         Dict[str, torch.Tensor]
             Dictionary containing:
-            - 'surf_pred': (B, 101, C_surf) surface predictions.
-            - 'vol_pred': (B, 3030, C_vol) volume predictions.
-            - 'displacements': (B, 101, 31, 2) reconstructed full 2D displacement field.
+            - 'surf_pred': (B, N_surf, C_surf) surface predictions.
+            - 'vol_pred': (B, N_vol, C_vol) volume predictions.
         """
-        geo = batch["geo"]
-        surf_query_pos = batch["surf_query_pos"]
-        vol_query_pos = batch["vol_query_pos"]
-        params = batch.get("params", None)
+        params = batch.params
         if params is not None and params.ndim == 2:
-            params = params.unsqueeze(1)  # (B, 1, cond_dim) to broadcast over spatial query points
+            params = params.unsqueeze(1)  # (B, 1, cond_dim) for spatial broadcasting
 
         # Execute SMART forward pass
-        y_hat_surf, y_hat_vol = self.model(
-            geo=geo,
-            surf_query_pos=surf_query_pos,
-            vol_query_pos=vol_query_pos,
+        y_hat_surf, y_hat_vol = self._model(
+            geo=batch.geo,
+            surf_query_pos=batch.surf_query_pos,
+            vol_query_pos=batch.vol_query_pos,
             params=params,
-        )
-
-        # Reconstruct the full (B, 101, 31, 2) mesh displacement tensor
-        full_displacements = self._reconstruct_displacement_field(
-            surf_pred=y_hat_surf,
-            vol_pred=y_hat_vol,
-            batch_size=geo.shape[0],
-            device=geo.device,
         )
 
         return {
             "surf_pred": y_hat_surf,
             "vol_pred": y_hat_vol,
-            "displacements": full_displacements,
         }
-
-    def _reconstruct_displacement_field(
-        self,
-        surf_pred: torch.Tensor,
-        vol_pred: torch.Tensor,
-        batch_size: int,
-        device: torch.device,
-    ) -> torch.Tensor:
-        """Stitch partitioned surface and volume predictions into unified mesh shape.
-
-        Parameters
-        ----------
-        surf_pred : torch.Tensor
-            Predictions at top boundary nodes, shape (B, 101, C_surf).
-        vol_pred : torch.Tensor
-            Predictions at interior nodes, shape (B, 3030, C_vol).
-        batch_size : int
-            Active batch size B.
-        device : torch.device
-            Target tensor execution device.
-
-        Returns
-        -------
-        torch.Tensor
-            Unified displacement field with shape (B, 101, 31, 2).
-        """
-        # Reshape interior volume predictions to (B, 101, 30, 2)
-        vol_mesh = vol_pred.reshape(batch_size, 101, 30, -1)
-
-        if self.surface_channels == 2:
-            surf_mesh = surf_pred.unsqueeze(2)  # (B, 101, 1, 2)
-        elif self.surface_channels == 1:
-            # If surface predicted only u_y, zero-fill u_x or take horizontal deformation from adjacent nodes
-            surf_ux = torch.zeros((batch_size, 101, 1, 1), device=device, dtype=surf_pred.dtype)
-            surf_uy = surf_pred.unsqueeze(2)  # (B, 101, 1, 1)
-            surf_mesh = torch.cat([surf_ux, surf_uy], dim=-1)  # (B, 101, 1, 2)
-        else:
-            surf_mesh = surf_pred[:, :, :2].unsqueeze(2)
-
-        # Concatenate along the y-coordinate dimension (30 interior + 1 top = 31)
-        full_u = torch.cat([vol_mesh[:, :, :, :2], surf_mesh[:, :, :, :2]], dim=2)
-        return full_u
 
     def get_torch_module(self) -> nn.Module:
         """Return encapsulated SMART PyTorch module for optimizer registration.
@@ -167,4 +115,4 @@ class SMARTModelWrapper(ModelWrapper):
         nn.Module
             The internal SMART instance.
         """
-        return self.model
+        return self._model

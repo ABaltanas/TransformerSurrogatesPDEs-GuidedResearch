@@ -19,7 +19,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -30,7 +29,7 @@ from src.evaluation.denormalizer import StatisticalDenormalizer
 from src.evaluation.exporters import CompositeReportExporter
 from src.evaluation.metrics import PlasticityMetricsCalculator
 from src.evaluation.runner import BatchedInferenceRunner
-from src.training.batch_loaders import SMARTBatchLoader
+from src.training.batch_loaders import DieDatasetSurfVolBatchLoader
 from src.training.wrappers.smart_wrapper import SMARTModelWrapper
 
 
@@ -245,18 +244,22 @@ def main() -> None:
         model.get_torch_module().load_state_dict(sd, strict=True)
         model.get_torch_module().to(device)
 
-        # DataLoader
-        b_loader = SMARTBatchLoader(stats=stats)
-        test_loader = DataLoader(
-            test_dataset,
+        # DataLoader via DieDatasetSurfVolBatchLoader
+        b_loader = DieDatasetSurfVolBatchLoader(
+            test_samples=test_dataset,
             batch_size=args.batch_size,
-            shuffle=False,
-            collate_fn=b_loader.loadDataset,
+            stats=stats,
             num_workers=0,
         )
+        test_loader = b_loader.get_test_loader()
 
-        # Ingest and predict
-        raw_predictions = runner.predict(model, test_loader, device=device)
+        # Ingest and predict (with output field reconstruction via BatchLoader)
+        raw_predictions = runner.predict(
+            model,
+            test_loader,
+            device=device,
+            batch_loader=b_loader,
+        )
         targets_dict = {
             "displacements": test_dataset.displacements,
             "coords_initial": test_dataset.coords_initial,

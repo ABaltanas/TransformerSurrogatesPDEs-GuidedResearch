@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import Dataset
 
 from src.evaluation.denormalizer import StatisticalDenormalizer
 from src.evaluation.engine import EvaluationEngine
@@ -18,7 +18,11 @@ from src.evaluation.metrics import PlasticityMetricsCalculator
 from src.evaluation.profiler import HardwareProfiler
 from src.evaluation.runner import BatchedInferenceRunner
 from src.evaluation.validators import DiePenetrationValidator
-from src.training.batch_loaders import SMARTBatchLoader
+from src.training.batch_loaders import (
+    DieDatasetSurfVolBatchLoader,
+    StandardBatchLoader,
+)
+from src.training.contracts import SurfVolBatch
 from src.training.wrappers.smart_wrapper import SMARTModelWrapper
 
 
@@ -57,10 +61,10 @@ class MockEvalPlasticityDataset(Dataset):
 
 
 def test_batched_inference_runner() -> None:
-    """Test BatchedInferenceRunner on mock dataset with ModelWrapper."""
+    """Test BatchedInferenceRunner on mock dataset with ModelWrapper and SurfVolBatch."""
     dataset = MockEvalPlasticityDataset(num_samples=4)
-    loader = SMARTBatchLoader()
-    dataloader = DataLoader(dataset, batch_size=2, collate_fn=loader.loadDataset)
+    loader = DieDatasetSurfVolBatchLoader(test_samples=dataset, batch_size=2)
+    dataloader = loader.get_test_loader()
 
     config = {
         "spatial_dim": 2,
@@ -75,7 +79,12 @@ def test_batched_inference_runner() -> None:
     wrapper = SMARTModelWrapper(config=config)
 
     runner = BatchedInferenceRunner()
-    preds = runner.predict(wrapper, dataloader, device=torch.device("cpu"))
+    preds = runner.predict(
+        wrapper,
+        dataloader,
+        device=torch.device("cpu"),
+        batch_loader=loader,
+    )
 
     assert "displacements" in preds
     assert preds["displacements"].shape == (4, 101, 31, 2)
@@ -201,13 +210,44 @@ def test_hardware_profiler() -> None:
     assert res["surrogate_speedup_vs_fem"] > 100.0
 
 
+def test_hardware_profiler_with_surf_vol_batch() -> None:
+    """Test HardwareProfiler handles SurfVolBatch device transfer and batch_size."""
+    profiler = HardwareProfiler(warmup_runs=1, timing_runs=2)
+    dataset = MockEvalPlasticityDataset(num_samples=4)
+    loader = DieDatasetSurfVolBatchLoader(test_samples=dataset, batch_size=4)
+    sample_batch = next(iter(loader.get_test_loader()))
+    assert isinstance(sample_batch, SurfVolBatch)
+    assert sample_batch.batch_size == 4
+
+    config = {
+        "spatial_dim": 2,
+        "surface_channels": 2,
+        "volume_channels": 2,
+        "latent_dim": 16,
+        "latent_geometry_points": 8,
+        "subsampled_geometry_points": 16,
+        "num_encoder_decoder_blocks": 1,
+        "num_heads": 2,
+    }
+    wrapper = SMARTModelWrapper(config=config)
+
+    res = profiler.profile_inference(
+        model=wrapper,
+        sample_batch=sample_batch,
+        device=torch.device("cpu"),
+        fem_reference_time_s=120.0,
+    )
+    assert res["inference_latency_ms_per_sample"] > 0.0
+    assert res["total_parameters"] > 0
+    assert res["surrogate_speedup_vs_fem"] > 0.0
+
+
 def test_evaluation_engine_end_to_end() -> None:
     """Test full EvaluationEngine lifecycle and report artifact export."""
     temp_dir = Path(tempfile.mkdtemp())
     try:
         dataset = MockEvalPlasticityDataset(num_samples=4)
-        loader = SMARTBatchLoader()
-        dataloader = DataLoader(dataset, batch_size=2, collate_fn=loader.loadDataset)
+        loader = DieDatasetSurfVolBatchLoader(test_samples=dataset, batch_size=2)
 
         config = {
             "spatial_dim": 2,
@@ -247,7 +287,7 @@ def test_evaluation_engine_end_to_end() -> None:
         results = engine.evaluate(
             model=wrapper,
             checkpoint_path=None,
-            test_loader=dataloader,
+            batch_loader=loader,
             stats_path=stats_file,
             output_dir=temp_dir / "report",
             device=torch.device("cpu"),
@@ -342,8 +382,7 @@ def test_evaluation_engine_with_training_telemetry() -> None:
     temp_dir = Path(tempfile.mkdtemp())
     try:
         dataset = MockEvalPlasticityDataset(num_samples=2)
-        loader = SMARTBatchLoader()
-        dataloader = DataLoader(dataset, batch_size=2, collate_fn=loader.loadDataset)
+        loader = DieDatasetSurfVolBatchLoader(test_samples=dataset, batch_size=2)
 
         config = {
             "spatial_dim": 2,
@@ -387,7 +426,7 @@ def test_evaluation_engine_with_training_telemetry() -> None:
         summary = engine.evaluate(
             model=wrapper,
             checkpoint_path=None,
-            test_loader=dataloader,
+            batch_loader=loader,
             stats_path=stats_file,
             output_dir=output_dir,
             device=torch.device("cpu"),
@@ -405,6 +444,50 @@ def test_evaluation_engine_with_training_telemetry() -> None:
         md_text = md_path.read_text(encoding="utf-8")
         assert "### 4. Training Convergence & Optimization KPIs" in md_text
         assert "training_curves.png" in md_text
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def test_evaluation_engine_contract_mismatch_fails_fast() -> None:
+    """Verify EvaluationEngine.evaluate raises TypeError on incompatible BatchLoader."""
+    temp_dir = Path(tempfile.mkdtemp(prefix="test_eval_contract_mismatch_"))
+    try:
+        dataset = MockEvalPlasticityDataset(num_samples=2)
+        incompatible_loader = StandardBatchLoader(test_samples=dataset, batch_size=2)
+        wrapper = SMARTModelWrapper(
+            config={
+                "spatial_dim": 2,
+                "surface_channels": 2,
+                "volume_channels": 2,
+                "latent_dim": 16,
+                "latent_geometry_points": 8,
+                "subsampled_geometry_points": 16,
+                "num_encoder_decoder_blocks": 1,
+                "num_heads": 2,
+            }
+        )
+        stats_file = temp_dir / "statistical_data.json"
+        stats_file.write_text(
+            json.dumps({"displacements": {"per_channel": {"mean": [0.0, 0.0], "std": [1.0, 1.0]}}}),
+            encoding="utf-8",
+        )
+        engine = EvaluationEngine(
+            runner=BatchedInferenceRunner(),
+            denormalizer=StatisticalDenormalizer(),
+            metrics_calc=PlasticityMetricsCalculator(),
+            validator=DiePenetrationValidator(),
+            profiler=HardwareProfiler(warmup_runs=1, timing_runs=1),
+            exporter=CompositeReportExporter(),
+        )
+        with pytest.raises(TypeError, match="Incompatible batch contract"):
+            engine.evaluate(
+                model=wrapper,
+                checkpoint_path=None,
+                batch_loader=incompatible_loader,
+                stats_path=stats_file,
+                output_dir=temp_dir / "out",
+                device=torch.device("cpu"),
+            )
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 

@@ -27,7 +27,7 @@ class HardwareProfiler(BenchmarkProfiler):
     def profile_inference(
         self,
         model: Any,
-        sample_batch: Dict[str, Any],
+        sample_batch: Any,
         device: torch.device,
         fem_reference_time_s: float = 120.0,
     ) -> Dict[str, float]:
@@ -37,8 +37,8 @@ class HardwareProfiler(BenchmarkProfiler):
         ----------
         model : Any
             The neural operator module (nn.Module) or ModelWrapper instance.
-        sample_batch : Dict[str, Any]
-            Sample batch for forward execution.
+        sample_batch : Any
+            Sample batch contract or tensor dictionary for forward execution.
         device : torch.device
             Target execution device.
         fem_reference_time_s : float, default=120.0
@@ -63,7 +63,9 @@ class HardwareProfiler(BenchmarkProfiler):
 
         # Batch size
         batch_size = 1
-        if isinstance(batch, dict):
+        if hasattr(batch, "batch_size"):
+            batch_size = int(batch.batch_size)
+        elif isinstance(batch, dict):
             for v in batch.values():
                 if isinstance(v, torch.Tensor):
                     batch_size = v.shape[0]
@@ -137,11 +139,11 @@ class HardwareProfiler(BenchmarkProfiler):
         }
 
     def _transfer_to_device(self, batch: Any, device: torch.device) -> Any:
-        """Recursively transfer batch tensors to target device."""
-        if isinstance(batch, torch.Tensor):
+        """Transfer typed batch contracts or nested tensor containers to target device."""
+        if hasattr(batch, "to") and callable(batch.to):
             return batch.to(device)
-        elif isinstance(batch, dict):
+        if isinstance(batch, dict):
             return {k: self._transfer_to_device(v, device) for k, v in batch.items()}
-        elif isinstance(batch, list):
+        if isinstance(batch, list):
             return [self._transfer_to_device(v, device) for v in batch]
         return batch

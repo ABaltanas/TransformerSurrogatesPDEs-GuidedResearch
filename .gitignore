@@ -51,6 +51,9 @@ venv.bak/
 wandb/
 *.log
 
+# Local refactoring & implementation planning drafts
+/doc/arquitecture/planningImplementations/
+
 # IDE / OS specific files
 .vscode/
 .idea/
