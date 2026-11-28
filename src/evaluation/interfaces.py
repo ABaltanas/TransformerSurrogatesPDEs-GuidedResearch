@@ -133,7 +133,7 @@ class BenchmarkProfiler(ABC):
     def profile_inference(
         self,
         model: Any,
-        sample_batch: Dict[str, Any],
+        sample_batch: Any,
         device: torch.device,
         fem_reference_time_s: float = 120.0,
     ) -> Dict[str, float]:
@@ -143,8 +143,8 @@ class BenchmarkProfiler(ABC):
         ----------
         model : Any
             The neural network module or ModelWrapper to benchmark.
-        sample_batch : Dict[str, Any]
-            A representative input batch.
+        sample_batch : Any
+            A representative input batch contract or tensor dictionary.
         device : torch.device
             Evaluation hardware device.
         fem_reference_time_s : float, default=120.0

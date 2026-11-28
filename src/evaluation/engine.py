@@ -18,6 +18,7 @@ from src.evaluation.interfaces import (
     TrainingHistoryAnalyzer,
 )
 from src.evaluation.training_history import TrainingTelemetryAnalyzer
+from src.training.contracts import SurfVolBatch
 from src.training.interfaces import ModelWrapper
 
 
@@ -228,18 +229,60 @@ class EvaluationEngine:
         all_u = []
         all_die = []
         for batch in test_loader:
-            if "coords_initial" in batch:
-                x0_tensor = batch["coords_initial"]
-                all_x0.append(x0_tensor.cpu().numpy() if isinstance(x0_tensor, torch.Tensor) else x0_tensor)
-            if "die_boundary_raw" in batch:
-                die_tensor = batch["die_boundary_raw"]
-                all_die.append(die_tensor.cpu().numpy() if isinstance(die_tensor, torch.Tensor) else die_tensor)
-            elif "die_boundary" in batch:
-                die_tensor = batch["die_boundary"]
-                all_die.append(die_tensor.cpu().numpy() if isinstance(die_tensor, torch.Tensor) else die_tensor)
-            if "targets" in batch and "displacements" in batch["targets"]:
-                u_tensor = batch["targets"]["displacements"]
-                all_u.append(u_tensor.cpu().numpy() if isinstance(u_tensor, torch.Tensor) else u_tensor)
+            if isinstance(batch, SurfVolBatch):
+                x0_tensor = batch.metadata.get("coords_initial")
+                if x0_tensor is not None:
+                    all_x0.append(
+                        x0_tensor.cpu().numpy()
+                        if isinstance(x0_tensor, torch.Tensor)
+                        else x0_tensor
+                    )
+                die_tensor = batch.metadata.get(
+                    "die_boundary_raw",
+                    batch.metadata.get("die_boundary"),
+                )
+                if die_tensor is not None:
+                    all_die.append(
+                        die_tensor.cpu().numpy()
+                        if isinstance(die_tensor, torch.Tensor)
+                        else die_tensor
+                    )
+                u_tensor = batch.targets.get("displacements")
+                if u_tensor is not None:
+                    all_u.append(
+                        u_tensor.cpu().numpy()
+                        if isinstance(u_tensor, torch.Tensor)
+                        else u_tensor
+                    )
+            elif isinstance(batch, dict):
+                if "coords_initial" in batch:
+                    x0_tensor = batch["coords_initial"]
+                    all_x0.append(
+                        x0_tensor.cpu().numpy()
+                        if isinstance(x0_tensor, torch.Tensor)
+                        else x0_tensor
+                    )
+                if "die_boundary_raw" in batch:
+                    die_tensor = batch["die_boundary_raw"]
+                    all_die.append(
+                        die_tensor.cpu().numpy()
+                        if isinstance(die_tensor, torch.Tensor)
+                        else die_tensor
+                    )
+                elif "die_boundary" in batch:
+                    die_tensor = batch["die_boundary"]
+                    all_die.append(
+                        die_tensor.cpu().numpy()
+                        if isinstance(die_tensor, torch.Tensor)
+                        else die_tensor
+                    )
+                if "targets" in batch and "displacements" in batch["targets"]:
+                    u_tensor = batch["targets"]["displacements"]
+                    all_u.append(
+                        u_tensor.cpu().numpy()
+                        if isinstance(u_tensor, torch.Tensor)
+                        else u_tensor
+                    )
 
         x0_arr = np.concatenate(all_x0, axis=0) if all_x0 else np.zeros((1, 101, 31, 2))
         u_arr = np.concatenate(all_u, axis=0) if all_u else np.zeros((1, 101, 31, 2))

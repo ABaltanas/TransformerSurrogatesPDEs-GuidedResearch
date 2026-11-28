@@ -80,11 +80,11 @@ class BatchedInferenceRunner(InferenceRunner):
         return aggregated
 
     def _transfer_to_device(self, batch: Any, device: torch.device) -> Any:
-        """Recursively send tensors within nested dictionary/list batches to target device."""
-        if isinstance(batch, torch.Tensor):
+        """Transfer typed batch contracts or nested tensor containers to target device."""
+        if hasattr(batch, "to") and callable(batch.to):
             return batch.to(device)
-        elif isinstance(batch, dict):
+        if isinstance(batch, dict):
             return {k: self._transfer_to_device(v, device) for k, v in batch.items()}
-        elif isinstance(batch, list):
+        if isinstance(batch, list):
             return [self._transfer_to_device(v, device) for v in batch]
         return batch
