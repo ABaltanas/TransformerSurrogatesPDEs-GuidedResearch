@@ -26,11 +26,11 @@ In our **2D elastoplastic forging benchmark**, the physical domain consists of:
 
 ```mermaid
 flowchart TD
-    subgraph Inputs["Batch Loader (SMARTBatchLoader)"]
-        GEO["geo: (B, 101, 2)<br>Rigid Die Profile"]
-        SURF_Q["surf_query_pos: (B, 101, 2)<br>Top Boundary Nodes"]
-        VOL_Q["vol_query_pos: (B, 3030, 2)<br>Continuum Interior Nodes"]
-        PARAMS["params: (B, cond_dim)<br>Optional Time/Material Vector"]
+    subgraph Inputs["Batch Contract (SurfVolBatch via DieDatasetSurfVolBatchLoader)"]
+        GEO["batch.geo: (B, 101, 2)<br>Rigid Die Profile"]
+        SURF_Q["batch.surf_query_pos: (B, 101, 2)<br>Top Boundary Nodes"]
+        VOL_Q["batch.vol_query_pos: (B, 3030, 2)<br>Continuum Interior Nodes"]
+        PARAMS["batch.params: (B, cond_dim)<br>Optional Time/Material Vector"]
     end
 
     subgraph Wrapper["SMARTModelWrapper.forward()"]
@@ -134,19 +134,21 @@ Below is the direct correspondence between each configuration parameter in `smar
 
 ### Signature
 ```python
-def forward(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+EXPECTED_BATCH_TYPE = SurfVolBatch
+
+def forward(self, batch: SurfVolBatch) -> Dict[str, torch.Tensor]:
 ```
 
-### Input Batch Arguments (`batch`)
+### Input Batch Contract (`SurfVolBatch`)
 
-The `batch` dictionary is provided by [`SMARTBatchLoader`](file:///home/arturobaltanas/University/GuidedResearch/src/training/batch_loaders.py#L15) and contains the following tensors:
+The typed [`SurfVolBatch`](file:///home/arturobaltanas/University/GuidedResearch/src/training/contracts.py) dataclass is produced by [`DieDatasetSurfVolBatchLoader`](file:///home/arturobaltanas/University/GuidedResearch/src/training/batch_loaders.py) (subclass of `SurfVolBatchLoader`) and provides the following attributes:
 
-| Dictionary Key | Tensor Shape | Data Type | Value Range | Description |
+| Attribute | Tensor Shape | Data Type | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| **`"geo"`** | `(B, 101, 2)` | `torch.float32` | $[0, 1]$ | Spatial coordinates of the rigid die boundary contour, normalized using global domain bounds. |
-| **`"surf_query_pos"`** | `(B, 101, 2)` | `torch.float32` | $[0, 1]$ | Spatial coordinates of the top boundary workpiece nodes ($y \approx 15.0$ mm), normalized to $[0, 1]$. |
-| **`"vol_query_pos"`** | `(B, 3030, 2)` | `torch.float32` | $[0, 1]$ | Spatial coordinates of the interior continuum workpiece nodes ($101 \times 30 = 3030$), normalized to $[0, 1]$. |
-| **`"params"`** *(optional)* | `(B, cond_dim)` or `(B, 1, cond_dim)` | `torch.float32` | Arbitrary / $[0, 1]$ | Optional global conditioning parameters (e.g. time $t$). If provided as 2D `(B, cond_dim)`, the wrapper automatically unsqueezes to `(B, 1, cond_dim)` to broadcast over all spatial query points. |
+| **`batch.geo`** | `(B, 101, 2)` | `torch.float32` | $[0, 1]$ | Spatial coordinates of the rigid die boundary contour, normalized using global domain bounds. |
+| **`batch.surf_query_pos`** | `(B, 101, 2)` | `torch.float32` | $[0, 1]$ | Spatial coordinates of the top boundary workpiece nodes ($y \approx 15.0$ mm), normalized to $[0, 1]$. |
+| **`batch.vol_query_pos`** | `(B, 3030, 2)` | `torch.float32` | $[0, 1]$ | Spatial coordinates of the interior continuum workpiece nodes ($101 \times 30 = 3030$), normalized to $[0, 1]$. |
+| **`batch.params`** *(optional)* | `(B, cond_dim)` or `(B, 1, cond_dim)` | `torch.float32` | Arbitrary / $[0, 1]$ | Optional global conditioning parameters (e.g. time $t$). If provided as 2D `(B, cond_dim)`, the wrapper automatically unsqueezes to `(B, 1, cond_dim)` to broadcast over all spatial query points. |
 
 ### Execution Pipeline
 
@@ -325,18 +327,19 @@ model_wrapper = SMARTModelWrapper(config=smart_config)
 
 ```python
 import torch
+from src.training.contracts import SurfVolBatch
 from src.training.wrappers.smart_wrapper import SMARTModelWrapper
 
-wrapper = SMARTModelWrapper()
+wrapper = SMARTModelWrapper(config={"parameter_channels": 1})
 
-# Synthetic batch matching SMARTBatchLoader output
+# Synthetic batch matching SurfVolBatch contract
 batch_size = 4
-batch = {
-    "geo": torch.rand(batch_size, 101, 2),
-    "surf_query_pos": torch.rand(batch_size, 101, 2),
-    "vol_query_pos": torch.rand(batch_size, 3030, 2),
-    "params": torch.rand(batch_size, 1),
-}
+batch = SurfVolBatch(
+    geo=torch.rand(batch_size, 101, 2),
+    surf_query_pos=torch.rand(batch_size, 101, 2),
+    vol_query_pos=torch.rand(batch_size, 3030, 2),
+    params=torch.rand(batch_size, 1),
+)
 
 # Execute forward
 predictions = wrapper.forward(batch)
@@ -351,8 +354,9 @@ print("displacements shape:", predictions["displacements"].shape)  # torch.Size(
 ## 7. Related Components and References
 
 * [`SMARTModelWrapper` Implementation](file:///home/arturobaltanas/University/GuidedResearch/src/training/wrappers/smart_wrapper.py)
-* [`ModelWrapper` Interface](file:///home/arturobaltanas/University/GuidedResearch/src/training/interfaces.py#L35-L68)
-* [`SMARTBatchLoader` Implementation](file:///home/arturobaltanas/University/GuidedResearch/src/training/batch_loaders.py#L15)
+* [`SurfVolBatch` Contract](file:///home/arturobaltanas/University/GuidedResearch/src/training/contracts.py)
+* [`ModelWrapper` Interface](file:///home/arturobaltanas/University/GuidedResearch/src/training/interfaces.py)
+* [`DieDatasetSurfVolBatchLoader` Implementation](file:///home/arturobaltanas/University/GuidedResearch/src/training/batch_loaders.py)
 * [`Training Architecture Document`](file:///home/arturobaltanas/University/GuidedResearch/doc/arquitecture/training_architecture.md)
 * [`SMART Model Architecture and Adaptation Guide`](file:///home/arturobaltanas/University/GuidedResearch/doc/studies/smart_model_architecture_and_dataset_adaptation.md)
 * [`Core SMART PyTorch Module`](file:///home/arturobaltanas/University/GuidedResearch/external/smart/smart/models/smart/smart.py#L436)

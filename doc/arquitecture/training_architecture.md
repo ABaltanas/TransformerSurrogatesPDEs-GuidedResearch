@@ -9,8 +9,8 @@ This document details the architectural design, component responsibilities, and 
 To maintain modularity and scientific rigor across all milestones (SMART, uPDEt, and operator baselines), the codebase is organized into nine distinct stages:
 
 1. **`DatasetEngine`:** Preprocesses raw simulation files (e.g., ABAQUS `.mat`) and saves clean, partitioned NumPy archives to disk (`train.npz`, `val.npz`, `test.npz`, `statistical_data.json`).
-2. **`BatchLoader`:** Reads simulation samples from disk partitions and prepares them into model-specific PyTorch tensor batches (`loadDataset`).
-3. **`ModelWrapper`:** Houses and instantiates the deep learning model (e.g., SMART, uPDEt), executes the forward pass, and standardizes input/output tensor shapes.
+2. **`BatchLoader` (`SurfVolBatchLoader` / `DieDatasetSurfVolBatchLoader`):** Owns PyTorch `DataLoader` splits (`train`/`val`/`test`), runs dataset-specific collation via the Template Method pattern (`_collate_batch` $\rightarrow$ `_extract_surf_vol`), and produces strongly typed batch contracts (`SurfVolBatch`).
+3. **`ModelWrapper`:** Houses and instantiates the deep learning model (e.g., SMART, uPDEt), declares `EXPECTED_BATCH_TYPE`, executes the forward pass on the typed batch contract, and standardizes output tensor shapes.
 4. **`LossEngine`:** Measures surrogate prediction errors against ground-truth simulation physics (e.g., Relative $L_2$, Mean Squared Error, boundary penalties).
 5. **`OptimizerController`:** Bridges the high-level optimization lifecycle abstraction to concrete PyTorch optimizers (`AdamW`, `Lion`), orchestrating learning rate schedules (e.g. 10% warmup + 90% cosine decay via `SequentialLR`) and pluggable health & safety strategies (`KillSwitch`).
 6. **`CheckpointHandler`:** Persists model weights, optimizer states, and epoch metadata to disk whenever validation metrics achieve a new best.
@@ -27,9 +27,9 @@ Rather than relying on model-specific, monolithic training scripts (which duplic
 ```mermaid
 flowchart TD
     DISK["Processed Disk Files<br>(train.npz, val.npz)"]
-    --> |"1. PyTorch DataLoader calls..."| BL["BatchLoader.loadDataset()<br>(Prepares model-ready batch)"]
-    --> |"2. batch dictionary"| MW["ModelWrapper.forward(batch)<br>★ HOUSES MODEL & EXECUTES FORWARD PASS ★"]
-    --> |"3. predictions dictionary"| LE["LossEngine.compute(predictions, targets)<br>(Evaluates objective function)"]
+    --> |"1. BatchLoader owns DataLoaders<br>(_collate_batch -> _extract_surf_vol)"| BL["DieDatasetSurfVolBatchLoader<br>(Produces typed SurfVolBatch)"]
+    --> |"2. SurfVolBatch.to(device)"| MW["ModelWrapper.forward(batch)<br>★ HOUSES MODEL & EXECUTES FORWARD PASS ★"]
+    --> |"3. predictions dictionary"| LE["LossEngine.compute(predictions, targets, batch)<br>(Evaluates objective function)"]
     --> |"4. scalar loss"| OPT["Optimizer.step(loss)<br>(Gradients, clipping, weight updates)"]
     --> |"5. validation metric"| CKPT["CheckpointHandler.save()<br>(Atomic write of best_model.pt)"]
     --> |"6. batch & epoch metrics"| TEL["TelemetryLogger / CliProgressMonitor<br>(Terminal progress bar, ETA, WandB)"]
@@ -99,9 +99,12 @@ classDiagram
     ModelWrapper <|-- UPDEtModelWrapper
     ModelWrapper <|-- BaselineFNOWrapper
 
-    %% BatchLoader Implementations
-    BatchLoader <|-- SMARTBatchLoader
+    %% BatchLoader Implementations (Template Method Hierarchy)
+    BatchLoader <|-- SurfVolBatchLoader
+    SurfVolBatchLoader <|-- DieDatasetSurfVolBatchLoader
     BatchLoader <|-- StandardBatchLoader
+    SurfVolBatchLoader ..> SurfVolBatch : "produces"
+    SMARTModelWrapper ..> SurfVolBatch : "consumes"
 
     %% LossEngine Implementations
     LossEngine <|-- RelativeL2LossEngine
@@ -121,9 +124,9 @@ classDiagram
         +Optimizer optimizer
         +CheckpointHandler checkpointer
         +TelemetryLogger logger
-        +train(train_loader: DataLoader, val_loader: DataLoader, epochs: int, device: torch.device) Dict~str, Any~
-        -_train_epoch(train_loader: DataLoader, epoch: int, total_epochs: int, device: torch.device) Dict~str, float~
-        -_validate_epoch(val_loader: DataLoader, device: torch.device) Dict~str, float~
+        +train(epochs: int, device: torch.device) Dict~str, Any~
+        -_train_epoch(epoch: int, total_epochs: int, device: torch.device) Dict~str, float~
+        -_validate_epoch(device: torch.device) Dict~str, float~
     }
 
     class Optimizer {
@@ -190,27 +193,52 @@ classDiagram
         +check_epoch(metric_val: Optional~float~) bool
     }
 
+    class SurfVolBatch {
+        <<dataclass>>
+        +Tensor geo
+        +Tensor surf_query_pos
+        +Tensor vol_query_pos
+        +Optional~Tensor~ params
+        +Dict~str, Tensor~ targets
+        +Dict~str, Tensor~ metadata
+        +int batch_size
+        +to(device: torch.device) SurfVolBatch
+    }
+
     class ModelWrapper {
         <<Interface>>
-        +Module model
-        +forward(batch: Dict~str, Tensor~) Dict~str, Tensor~
-        +get_torch_module() Module
+        +type EXPECTED_BATCH_TYPE$
+        +forward(batch: Any)* Dict~str, Tensor~
+        +get_torch_module()* Module
     }
 
     class SMARTModelWrapper {
-        +SMART model
-        +forward(batch: Dict~str, Tensor~) Dict~str, Tensor~
+        +type EXPECTED_BATCH_TYPE$ = SurfVolBatch
+        -SMART _model
+        +forward(batch: SurfVolBatch) Dict~str, Tensor~
         +get_torch_module() Module
         -_reconstruct_displacement_field(surf_out: Tensor, vol_out: Tensor) Tensor
     }
 
     class BatchLoader {
-        <<Interface>>
-        +loadDataset(samples: List~Dict~str, ndarray~~) Dict~str, Tensor~
+        <<abstract>>
+        +type BATCH_TYPE$
+        +get_train_loader() DataLoader
+        +get_val_loader() DataLoader
+        +get_test_loader() DataLoader
+        #_build_loader(samples, shuffle) DataLoader
+        #_collate_batch(samples)* Any
     }
 
-    class SMARTBatchLoader {
-        +loadDataset(samples: List~Dict~str, ndarray~~) Dict~str, Tensor~
+    class SurfVolBatchLoader {
+        <<abstract>>
+        +type BATCH_TYPE$ = SurfVolBatch
+        #_collate_batch(samples) SurfVolBatch
+        #_extract_surf_vol(samples)* Dict~str, ndarray~
+    }
+
+    class DieDatasetSurfVolBatchLoader {
+        #_extract_surf_vol(samples) Dict~str, ndarray~
     }
 
     class LossEngine {
@@ -249,20 +277,22 @@ classDiagram
 
 ## 4. In-Depth Component Specifications & Responsibilities
 
-### 4.1 `BatchLoader` (Data Boundary Strategy)
-* **Contract:** `loadDataset(samples: List[Dict[str, np.ndarray]]) -> Dict[str, torch.Tensor]`
-* **Purpose:** Custom collation logic passed to PyTorch's `DataLoader(collate_fn=batch_loader.loadDataset)`. Converts raw NumPy dictionaries into batched, coordinate-scaled, type-casted PyTorch tensors.
-* **Implementations:**
-  - **`SMARTBatchLoader`:** Bridges 2D forging into SMART's 3-part input signature:
-    1. **`geo` ($101$ points):** The rigid die contour (`die_boundary`), normalized from physical millimeter coordinates ($[-49.65, 0.35] \times [14.1, 26.1]$) into unit bounding-box coordinates $[0, 1]^2$.
-    2. **`surf_query_pos` ($101$ points):** The top surface row of the undeformed metal workpiece ($y \approx 15.0$ mm), scaled to $[0, 1]^2$.
-    3. **`vol_query_pos` ($3030$ points):** The interior $101 \times 30$ continuum nodes of the undeformed workpiece, flattened and scaled to $[0, 1]^2$.
-    4. **`targets`:** Normalizes ground-truth displacements partitioned into `surf_data` `(B, 101, 1)` and `vol_data` `(B, 3030, 2)`.
-  - **`StandardBatchLoader`:** Packs the full workpiece directly as a grid tensor `(B, 101, 31, 2)` for architectures like FNO or uPDEt without partitioning nodes.
+### 4.1 `BatchLoader` & `SurfVolBatch` (Data Boundary & Contract Strategy)
+* **Contract (`SurfVolBatch`):** Strongly typed `@dataclass` in `src/training/contracts.py` carrying `geo`, `surf_query_pos`, `vol_query_pos`, optional `params`, `targets`, and `metadata`, plus `.to(device)` and `.batch_size`.
+* **Base Class (`BatchLoader`):** Declares `BATCH_TYPE: type`, owns `_train_loader`, `_val_loader`, and `_test_loader` via `_build_loader(...)` with `collate_fn=self._collate_batch`, and exposes `get_train_loader()`, `get_val_loader()`, and `get_test_loader()`.
+* **Template Method Hierarchy:**
+  - **`SurfVolBatchLoader` (ABC):** Sets `BATCH_TYPE = SurfVolBatch`, implements `_collate_batch(samples) -> SurfVolBatch`, and delegates dataset-specific array extraction to `_extract_surf_vol(samples)`.
+  - **`DieDatasetSurfVolBatchLoader`:** Isolates 2D elastoplastic forging partitioning and normalization inside `_extract_surf_vol`:
+    1. **`geo` ($101$ points):** The rigid die contour (`die_boundary`), normalized from physical millimeter coordinates ($[-50.0, 1.0] \times [0.0, 27.0]$) into $[0, 1]^2$.
+    2. **`surf_query_pos` ($101$ points):** The top surface row of the undeformed metal workpiece ($y \approx 15.0$ mm), sliced after full-array normalization.
+    3. **`vol_query_pos` ($3030$ points):** The interior $101 \times 30$ continuum nodes, sliced and flattened after full-array normalization.
+    4. **`targets` & `metadata`:** Standardized `surf_data` and `vol_data`, raw `displacements` in `targets`, and raw `coords_initial` / `die_boundary_raw` in `metadata`.
+  - **`StandardBatchLoader`:** Sets `BATCH_TYPE = dict` and packs the full workpiece directly as a grid tensor `(B, 101, 31, 2)` for architectures like FNO or uPDEt without partitioning nodes.
 
 ### 4.2 `ModelWrapper` (Model Boundary & Forward Execution)
 * **Contract:**
-  - `forward(batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]`
+  - `EXPECTED_BATCH_TYPE: type` (validated against `batch_loader.BATCH_TYPE` inside `TrainingEngine.__init__`)
+  - `forward(batch: Any) -> Dict[str, torch.Tensor]` (`SurfVolBatch` for `SMARTModelWrapper`)
   - `get_torch_module() -> torch.nn.Module`
 * **Purpose:** **Houses, initializes, and owns the deep learning model instance.** It isolates model-specific forward signatures and reconstructs unified prediction tensors.
 * **Responsibilities:**
