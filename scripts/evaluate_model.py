@@ -633,7 +633,7 @@ def main() -> None:
     summary = engine.evaluate(
         model=model_wrapper,
         checkpoint_path=checkpoint_path,
-        test_loader=test_loader,
+        batch_loader=batch_loader,
         stats_path=stats_path,
         output_dir=output_dir,
         device=device,
@@ -646,7 +646,12 @@ def main() -> None:
     if not args.no_plots:
         print("Generating displacement contour comparison plots...")
         test_npz_data = np.load(test_npz_path)
-        raw_predictions = engine.runner.predict(model_wrapper, test_loader, device)
+        raw_predictions = engine.runner.predict(
+            model_wrapper,
+            test_loader,
+            device,
+            batch_loader=batch_loader,
+        )
         targets_dict, initial_mesh, die_contours = engine._extract_ground_truth(
             test_loader=test_loader,
             test_npz_path=test_npz_path,

@@ -253,8 +253,13 @@ def main() -> None:
         )
         test_loader = b_loader.get_test_loader()
 
-        # Ingest and predict
-        raw_predictions = runner.predict(model, test_loader, device=device)
+        # Ingest and predict (with output field reconstruction via BatchLoader)
+        raw_predictions = runner.predict(
+            model,
+            test_loader,
+            device=device,
+            batch_loader=b_loader,
+        )
         targets_dict = {
             "displacements": test_dataset.displacements,
             "coords_initial": test_dataset.coords_initial,
