@@ -2,7 +2,8 @@
 
 from pathlib import Path
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, ClassVar, Dict, Optional
+
 import torch
 import torch.nn as nn
 
@@ -17,14 +18,15 @@ try:
 except ImportError:
     SMART = None  # Fallback if external submodule is uninitialized
 
+from src.training.contracts import SurfVolBatch
 from src.training.interfaces import ModelWrapper
 
 
 class SMARTModelWrapper(ModelWrapper):
     """Wrapper encapsulating the SMART architecture for 2D elastoplastic forging.
 
-    Initializes the SMART model, handles keyword argument unpacking during the forward
-    pass, and reconstructs the full 2D displacement field tensor from partitioned
+    Consumes typed ``SurfVolBatch`` contracts, unpacks SMART forward arguments,
+    and reconstructs the full 2D displacement field tensor from partitioned
     surface and volume predictions.
 
     Parameters
@@ -33,6 +35,8 @@ class SMARTModelWrapper(ModelWrapper):
         Hyperparameter configuration dictionary for SMART. Default values align with
         the 2D plasticity benchmark (spatial_dim=2, latent_dim=128, etc.).
     """
+
+    EXPECTED_BATCH_TYPE: ClassVar[type] = SurfVolBatch
 
     def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
         if SMART is None:
@@ -56,7 +60,7 @@ class SMARTModelWrapper(ModelWrapper):
         self.dropout = float(cfg.get("dropout", 0.0))
 
         # 1. Instantiate the deep learning model instance
-        self.model = SMART(
+        self._model = SMART(
             spatial_dim=self.spatial_dim,
             surface_channels=self.surface_channels,
             volume_channels=self.volume_channels,
@@ -69,16 +73,16 @@ class SMARTModelWrapper(ModelWrapper):
             pos_scale_factor=self.pos_scale_factor,
             dropout=self.dropout,
         )
-        self.model.initialize_weights()
+        self._model.initialize_weights()
 
-    def forward(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    def forward(self, batch: SurfVolBatch) -> Dict[str, torch.Tensor]:
         """Execute forward pass through SMART and reconstruct full displacement field.
 
         Parameters
         ----------
-        batch : Dict[str, torch.Tensor]
-            Batch dictionary containing 'geo', 'surf_query_pos', 'vol_query_pos',
-            and optional 'params'.
+        batch : SurfVolBatch
+            Typed surface/volume batch contract carrying ``geo``,
+            ``surf_query_pos``, ``vol_query_pos``, and optional ``params``.
 
         Returns
         -------
@@ -88,15 +92,15 @@ class SMARTModelWrapper(ModelWrapper):
             - 'vol_pred': (B, 3030, C_vol) volume predictions.
             - 'displacements': (B, 101, 31, 2) reconstructed full 2D displacement field.
         """
-        geo = batch["geo"]
-        surf_query_pos = batch["surf_query_pos"]
-        vol_query_pos = batch["vol_query_pos"]
-        params = batch.get("params", None)
+        geo = batch.geo
+        surf_query_pos = batch.surf_query_pos
+        vol_query_pos = batch.vol_query_pos
+        params = batch.params
         if params is not None and params.ndim == 2:
             params = params.unsqueeze(1)  # (B, 1, cond_dim) to broadcast over spatial query points
 
         # Execute SMART forward pass
-        y_hat_surf, y_hat_vol = self.model(
+        y_hat_surf, y_hat_vol = self._model(
             geo=geo,
             surf_query_pos=surf_query_pos,
             vol_query_pos=vol_query_pos,
@@ -167,4 +171,4 @@ class SMARTModelWrapper(ModelWrapper):
         nn.Module
             The internal SMART instance.
         """
-        return self.model
+        return self._model

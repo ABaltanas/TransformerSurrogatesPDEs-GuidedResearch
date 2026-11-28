@@ -1,11 +1,17 @@
 """Surrogate model training subsystem.
 
-Provides orchestrators, interfaces, and strategies for neural operator optimization,
-batch preparation, model wrapping, and real-time execution telemetry.
+Provides orchestrators, typed batch contracts, interfaces, and strategies for
+neural operator optimization, batch preparation, model wrapping, and real-time
+execution telemetry.
 """
 
-from src.training.batch_loaders import SMARTBatchLoader, StandardBatchLoader
+from src.training.batch_loaders import (
+    DieDatasetSurfVolBatchLoader,
+    StandardBatchLoader,
+    SurfVolBatchLoader,
+)
 from src.training.checkpoints import TorchCheckpointHandler
+from src.training.contracts import SurfVolBatch
 from src.training.engine import TrainingEngine
 from src.training.interfaces import (
     BatchLoader,
@@ -38,6 +44,8 @@ from src.training.optimizers import (
 from src.training.wrappers.smart_wrapper import SMARTModelWrapper
 
 __all__ = [
+    # Batch Contracts
+    "SurfVolBatch",
     # Interfaces
     "BatchLoader",
     "ModelWrapper",
@@ -46,8 +54,9 @@ __all__ = [
     "KillSwitch",
     "CheckpointHandler",
     "TelemetryLogger",
-    # Concrete Loaders
-    "SMARTBatchLoader",
+    # Concrete & Abstract Loaders
+    "SurfVolBatchLoader",
+    "DieDatasetSurfVolBatchLoader",
     "StandardBatchLoader",
     # Concrete Wrappers
     "SMARTModelWrapper",

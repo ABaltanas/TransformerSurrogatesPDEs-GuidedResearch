@@ -1,10 +1,8 @@
 """Orchestrator for surrogate model training, validation, and optimization."""
 
-from pathlib import Path
 from typing import Any, Dict, Optional
+
 import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader
 
 from src.training.interfaces import (
     BatchLoader,
@@ -20,8 +18,8 @@ class TrainingEngine:
     """Coordinates surrogate model training, validation, optimization, and checkpointing.
 
     Acts as the central orchestrator coordinating decoupled strategy components:
-    - ModelWrapper: Executes the forward pass and isolates architecture signatures.
-    - BatchLoader: Prepares model-ready batches.
+    - ModelWrapper: Executes the forward pass and declares ``EXPECTED_BATCH_TYPE``.
+    - BatchLoader: Owns train/val/test DataLoaders and declares ``BATCH_TYPE``.
     - LossEngine: Computes scalar backpropagation objectives and component breakdowns.
     - Optimizer: Handles gradient clipping, parameter updates, and LR scheduling.
     - CheckpointHandler: Persists atomic checkpoints to disk.
@@ -32,7 +30,7 @@ class TrainingEngine:
     model_wrapper : ModelWrapper
         Wrapper housing and executing the neural network architecture.
     batch_loader : BatchLoader
-        Strategy preparing raw partition samples into model-ready tensor batches.
+        DataModule-style loader owning split DataLoaders and batch collation.
     loss_engine : LossEngine
         Objective calculation strategy.
     optimizer : Optimizer
@@ -41,6 +39,14 @@ class TrainingEngine:
         Checkpoint persistence manager.
     logger : TelemetryLogger
         Telemetry and metrics logging observer.
+    use_amp : bool, default=False
+        Enable automatic mixed precision (FP16) on CUDA devices.
+
+    Raises
+    ------
+    TypeError
+        If ``batch_loader.BATCH_TYPE`` is not compatible with
+        ``model_wrapper.EXPECTED_BATCH_TYPE``.
     """
 
     def __init__(
@@ -53,6 +59,25 @@ class TrainingEngine:
         logger: TelemetryLogger,
         use_amp: bool = False,
     ) -> None:
+        actual_batch_type = getattr(batch_loader, "BATCH_TYPE", None)
+        expected_batch_type = getattr(model_wrapper, "EXPECTED_BATCH_TYPE", None)
+        if not isinstance(actual_batch_type, type) or not isinstance(
+            expected_batch_type,
+            type,
+        ):
+            raise TypeError(
+                f"BatchLoader ({type(batch_loader).__name__}) and ModelWrapper "
+                f"({type(model_wrapper).__name__}) must define valid type attributes "
+                "'BATCH_TYPE' and 'EXPECTED_BATCH_TYPE'."
+            )
+        if not issubclass(actual_batch_type, expected_batch_type):
+            raise TypeError(
+                f"Incompatible batch contract: {type(batch_loader).__name__} produces "
+                f"'{actual_batch_type.__name__}', but "
+                f"{type(model_wrapper).__name__} expects "
+                f"'{expected_batch_type.__name__}'."
+            )
+
         self.model_wrapper = model_wrapper
         self.batch_loader = batch_loader
         self.loss_engine = loss_engine
@@ -63,38 +88,42 @@ class TrainingEngine:
 
     def train(
         self,
-        train_loader: DataLoader,
-        val_loader: DataLoader,
         epochs: int,
         device: torch.device,
         max_grad_norm: Optional[float] = 1.0,
         start_epoch: int = 1,
         best_val_loss: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Execute full training and validation schedule.
+        """Execute full training and validation schedule using ``self.batch_loader``.
 
         Parameters
         ----------
-        train_loader : DataLoader
-            DataLoader wrapping the training partition.
-        val_loader : DataLoader
-            DataLoader wrapping the validation partition.
         epochs : int
             Total training epochs.
         device : torch.device
-            Hardware target device (e.g. cuda:0 or cpu).
+            Hardware target device (e.g., ``cuda:0`` or ``cpu``).
         max_grad_norm : Optional[float], default=1.0
             Maximum gradient norm threshold for clipping.
         start_epoch : int, default=1
             Starting epoch index (useful when resuming from a checkpoint).
         best_val_loss : Optional[float], default=None
-            Initial best validation loss benchmark. If None, queries checkpointer or uses inf.
+            Initial best validation loss benchmark. If None, queries checkpointer
+            or uses infinity.
 
         Returns
         -------
         Dict[str, Any]
             Execution summary containing best validation loss and checkpoint paths.
+
+        Raises
+        ------
+        ValueError
+            If ``self.batch_loader`` does not have both train and val splits configured.
         """
+        # Fail fast if train or validation loaders are missing before GPU allocation
+        train_loader = self.batch_loader.get_train_loader()
+        _ = self.batch_loader.get_val_loader()
+
         if best_val_loss is None:
             if hasattr(self.checkpointer, "get_best_val_loss"):
                 best_val_loss = self.checkpointer.get_best_val_loss()
@@ -111,19 +140,26 @@ class TrainingEngine:
             self.logger.start_epoch(epoch, epochs, len(train_loader))
 
             # 1. Training step across all batches in train_loader
-            train_metrics = self._train_epoch(train_loader, epoch, epochs, device, max_grad_norm)
+            train_metrics = self._train_epoch(epoch, epochs, device, max_grad_norm)
 
             # 2. Validation step across all batches in val_loader
-            val_metrics = self._validate_epoch(val_loader, device)
+            val_metrics = self._validate_epoch(device)
 
             # 3. Learning rate schedule step & health check
             try:
-                current_lr = self.optimizer.epoch_step(val_metrics.get("loss_total", None))
+                current_lr = self.optimizer.epoch_step(
+                    val_metrics.get("loss_total", None)
+                )
             except StopIteration:
                 current_lr = self.optimizer.get_learning_rate()
-                self.logger.end_epoch(epoch, epochs, train_metrics, val_metrics, current_lr)
-                # Save final checkpoint state before terminating
-                save_states = {}
+                self.logger.end_epoch(
+                    epoch,
+                    epochs,
+                    train_metrics,
+                    val_metrics,
+                    current_lr,
+                )
+                save_states: Dict[str, Any] = {}
                 if hasattr(self.optimizer, "get_state_dict"):
                     save_states = self.optimizer.get_state_dict()
                 self.checkpointer.save(
@@ -137,7 +173,13 @@ class TrainingEngine:
                 break
 
             # 4. Telemetry logging and progress report
-            self.logger.end_epoch(epoch, epochs, train_metrics, val_metrics, current_lr)
+            self.logger.end_epoch(
+                epoch,
+                epochs,
+                train_metrics,
+                val_metrics,
+                current_lr,
+            )
 
             # 5. Checkpointing
             val_loss = val_metrics.get("loss_total", float("inf"))
@@ -168,38 +210,38 @@ class TrainingEngine:
 
     def _train_epoch(
         self,
-        dataloader: DataLoader,
         epoch: int,
         total_epochs: int,
         device: torch.device,
         max_grad_norm: Optional[float],
     ) -> Dict[str, float]:
-        """Execute single training epoch across batches."""
+        """Execute single training epoch across batches from ``batch_loader``."""
+        del epoch, total_epochs
+        dataloader = self.batch_loader.get_train_loader()
         model = self.model_wrapper.get_torch_module()
         model.train()
         accumulated_losses: Dict[str, float] = {}
         total_batches = len(dataloader)
         amp_enabled = self.use_amp and device.type == "cuda"
 
-
-        """
-        raw_batch:
-            dict[str, torch.Tensor | dict[str, torch.Tensor]]:
-                - 7 of its 8 keys ("geo", "surf_query_pos", "vol_query_pos", "params",
-                "time_params", "coords_initial", "die_boundary_raw") map directly to
-                str -> torch.Tensor.
-                - 1 key ("targets") is a sub-dictionary dict[str, torch.Tensor]
-                (containing "surf_data", "vol_data", and "displacements").
-        """
         for batch_idx, raw_batch in enumerate(dataloader, start=1):
-            # Transfer tensor batch to hardware device
+            # Transfer batch contract to target hardware device
             batch = self._transfer_batch_to_device(raw_batch, device)
+            targets = batch.targets if hasattr(batch, "targets") else batch["targets"]
             self.optimizer.zero_grad()
 
             # Forward pass executed via ModelWrapper with optional mixed precision
-            with torch.amp.autocast(device_type="cuda", dtype=torch.float16, enabled=amp_enabled):
+            with torch.amp.autocast(
+                device_type="cuda",
+                dtype=torch.float16,
+                enabled=amp_enabled,
+            ):
                 predictions = self.model_wrapper.forward(batch)
-                loss, loss_components = self.loss_engine.compute(predictions, batch["targets"], batch)
+                loss, loss_components = self.loss_engine.compute(
+                    predictions,
+                    targets,
+                    batch,
+                )
 
             # Backward pass, gradient clipping, and weight update
             self.optimizer.step(loss, max_grad_norm=max_grad_norm)
@@ -215,10 +257,10 @@ class TrainingEngine:
 
     def _validate_epoch(
         self,
-        dataloader: DataLoader,
         device: torch.device,
     ) -> Dict[str, float]:
         """Execute validation epoch with gradients disabled."""
+        dataloader = self.batch_loader.get_val_loader()
         model = self.model_wrapper.get_torch_module()
         model.eval()
         accumulated_losses: Dict[str, float] = {}
@@ -228,9 +270,20 @@ class TrainingEngine:
         with torch.no_grad():
             for raw_batch in dataloader:
                 batch = self._transfer_batch_to_device(raw_batch, device)
-                with torch.amp.autocast(device_type="cuda", dtype=torch.float16, enabled=amp_enabled):
+                targets = (
+                    batch.targets if hasattr(batch, "targets") else batch["targets"]
+                )
+                with torch.amp.autocast(
+                    device_type="cuda",
+                    dtype=torch.float16,
+                    enabled=amp_enabled,
+                ):
                     predictions = self.model_wrapper.forward(batch)
-                    _, loss_components = self.loss_engine.compute(predictions, batch["targets"], batch)
+                    _, loss_components = self.loss_engine.compute(
+                        predictions,
+                        targets,
+                        batch,
+                    )
 
                 for k, v in loss_components.items():
                     accumulated_losses[k] = accumulated_losses.get(k, 0.0) + v
@@ -238,11 +291,14 @@ class TrainingEngine:
         return {k: v / max(1, total_batches) for k, v in accumulated_losses.items()}
 
     def _transfer_batch_to_device(self, batch: Any, device: torch.device) -> Any:
-        """Recursively transfer tensors within nested batch dictionaries to device."""
-        if isinstance(batch, torch.Tensor):
+        """Transfer typed batch contracts or nested tensor containers to device."""
+        if hasattr(batch, "to") and callable(batch.to):
             return batch.to(device)
-        elif isinstance(batch, dict):
-            return {k: self._transfer_batch_to_device(v, device) for k, v in batch.items()}
-        elif isinstance(batch, list):
+        if isinstance(batch, dict):
+            return {
+                k: self._transfer_batch_to_device(v, device)
+                for k, v in batch.items()
+            }
+        if isinstance(batch, list):
             return [self._transfer_batch_to_device(v, device) for v in batch]
         return batch
