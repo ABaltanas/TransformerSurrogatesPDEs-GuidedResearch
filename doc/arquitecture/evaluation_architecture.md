@@ -122,11 +122,11 @@ classDiagram
         +FeasibilityValidator validator
         +BenchmarkProfiler profiler
         +ReportExporter exporter
-        +evaluate(model: Module, checkpoint_path: Path, test_loader: DataLoader, stats_path: Path, output_dir: Path, device: torch.device, fem_reference_time_s: float) Dict~str, Any~
+        +evaluate(model: Any, checkpoint_path: Optional~Path~, batch_loader: BatchLoader, stats_path: Path, output_dir: Path, device: torch.device, fem_reference_time_s: float) Dict~str, Any~
     }
 
     class InferenceRunner {
-        +predict(model: Module, dataloader: DataLoader, device: torch.device) Dict~str, ndarray~
+        +predict(model: Any, dataloader: DataLoader, device: torch.device, batch_loader: Optional~BatchLoader~) Dict~str, ndarray~
     }
 
     class Denormalizer {
@@ -169,8 +169,8 @@ classDiagram
 ## 6. In-Depth Component Specifications & Responsibilities
 
 ### 6.1 `InferenceRunner` (Deterministic Execution)
-* **Contract:** `predict(model: nn.Module, dataloader: DataLoader, device: torch.device) -> Dict[str, np.ndarray]`
-* **Purpose:** Runs batch-wise inference across the test partition under strict evaluation conditions (`model.eval()`, `torch.no_grad()`).
+* **Contract:** `predict(model: Any, dataloader: DataLoader, device: torch.device, batch_loader: Optional[BatchLoader] = None) -> Dict[str, np.ndarray]`
+* **Purpose:** Runs batch-wise inference across the test partition under strict evaluation conditions (`model.eval()`, `torch.no_grad()`), delegating optional output field reconstruction to `batch_loader.reconstruct_predictions(preds, batch)`.
 * **Output:** Concatenates all batches across the test set into complete NumPy arrays containing predictions for all test simulations.
 
 ### 6.2 `Denormalizer` (Physical Rescaling)

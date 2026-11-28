@@ -217,7 +217,6 @@ classDiagram
         -SMART _model
         +forward(batch: SurfVolBatch) Dict~str, Tensor~
         +get_torch_module() Module
-        -_reconstruct_displacement_field(surf_out: Tensor, vol_out: Tensor) Tensor
     }
 
     class BatchLoader {
@@ -226,6 +225,7 @@ classDiagram
         +get_train_loader() DataLoader
         +get_val_loader() DataLoader
         +get_test_loader() DataLoader
+        +reconstruct_predictions(predictions: Dict~str, Tensor~, batch: Optional~Any~) Dict~str, Tensor~
         #_build_loader(samples, shuffle) DataLoader
         #_collate_batch(samples)* Any
     }
@@ -233,12 +233,15 @@ classDiagram
     class SurfVolBatchLoader {
         <<abstract>>
         +type BATCH_TYPE$ = SurfVolBatch
+        +reconstruct_predictions(predictions: Dict~str, Tensor~, batch: Optional~SurfVolBatch~) Dict~str, Tensor~
         #_collate_batch(samples) SurfVolBatch
         #_extract_surf_vol(samples)* Dict~str, ndarray~
+        #_reconstruct_surf_vol(surf_pred: Tensor, vol_pred: Tensor, batch: Optional~SurfVolBatch~)* Dict~str, Tensor~
     }
 
     class DieDatasetSurfVolBatchLoader {
         #_extract_surf_vol(samples) Dict~str, ndarray~
+        #_reconstruct_surf_vol(surf_pred: Tensor, vol_pred: Tensor, batch: Optional~SurfVolBatch~) Dict~str, Tensor~
     }
 
     class LossEngine {
@@ -279,10 +282,10 @@ classDiagram
 
 ### 4.1 `BatchLoader` & `SurfVolBatch` (Data Boundary & Contract Strategy)
 * **Contract (`SurfVolBatch`):** Strongly typed `@dataclass` in `src/training/contracts.py` carrying `geo`, `surf_query_pos`, `vol_query_pos`, optional `params`, `targets`, and `metadata`, plus `.to(device)` and `.batch_size`.
-* **Base Class (`BatchLoader`):** Declares `BATCH_TYPE: type`, owns `_train_loader`, `_val_loader`, and `_test_loader` via `_build_loader(...)` with `collate_fn=self._collate_batch`, and exposes `get_train_loader()`, `get_val_loader()`, and `get_test_loader()`.
-* **Template Method Hierarchy:**
-  - **`SurfVolBatchLoader` (ABC):** Sets `BATCH_TYPE = SurfVolBatch`, implements `_collate_batch(samples) -> SurfVolBatch`, and delegates dataset-specific array extraction to `_extract_surf_vol(samples)`.
-  - **`DieDatasetSurfVolBatchLoader`:** Isolates 2D elastoplastic forging partitioning and normalization inside `_extract_surf_vol`:
+* **Base Class (`BatchLoader`):** Declares `BATCH_TYPE: type`, owns `_train_loader`, `_val_loader`, and `_test_loader` via `_build_loader(...)` with `collate_fn=self._collate_batch`, exposes `get_train_loader()`, `get_val_loader()`, and `get_test_loader()`, and provides a default identity pass-through `reconstruct_predictions(predictions, batch=None)`.
+* **Bidirectional Template Method Hierarchy:**
+  - **`SurfVolBatchLoader` (ABC):** Sets `BATCH_TYPE = SurfVolBatch`, implements `_collate_batch(samples) -> SurfVolBatch` (delegating to `_extract_surf_vol(samples)*`) and `reconstruct_predictions(predictions, batch=None)` (delegating to `_reconstruct_surf_vol(surf_pred, vol_pred, batch=None)*`).
+  - **`DieDatasetSurfVolBatchLoader`:** Isolates both 2D elastoplastic forging partitioning (`_extract_surf_vol`) and differentiable inverse mesh stitching (`_reconstruct_surf_vol`, dynamically inferring `(nx, ny)` without hardcoded grid sizes):
     1. **`geo` ($101$ points):** The rigid die contour (`die_boundary`), normalized from physical millimeter coordinates ($[-50.0, 1.0] \times [0.0, 27.0]$) into $[0, 1]^2$.
     2. **`surf_query_pos` ($101$ points):** The top surface row of the undeformed metal workpiece ($y \approx 15.0$ mm), sliced after full-array normalization.
     3. **`vol_query_pos` ($3030$ points):** The interior $101 \times 30$ continuum nodes, sliced and flattened after full-array normalization.
