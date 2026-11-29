@@ -12,13 +12,13 @@ Handles both:
 
 Usage:
 ------
-python scripts/DatasetAnalysis/plot_random_samples.py \\
+python scripts/dataset_analysis/plot_random_samples.py \\
     --data_dir data/processed/ds_plasticity_nochange \\
     --output_dir results/DatasetAnalysis/ds_plasticity_nochange \\
     --num_samples 3 --seed 42
 
 Or using positional argument:
-python scripts/DatasetAnalysis/plot_random_samples.py data/processed/ds_plasticity_onlyFinalStep
+python scripts/dataset_analysis/plot_random_samples.py data/processed/ds_plasticity_onlyFinalStep
 """
 
 import argparse

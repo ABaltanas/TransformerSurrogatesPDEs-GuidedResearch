@@ -204,7 +204,7 @@ def generate_for_run(
 
 
 def main() -> None:
-    project_root = Path(__file__).resolve().parents[1]
+    project_root = Path(__file__).resolve().parents[2]
     lion_base = (
         project_root
         / "results"

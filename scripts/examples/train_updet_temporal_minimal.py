@@ -1,6 +1,6 @@
 """Minimal, didactic temporal training script for uPDEt-KNN.
 
-Mirrors scripts/train_smart_temporal_minimal.py to illustrate how
+Mirrors scripts/examples/train_smart_temporal_minimal.py to illustrate how
 DieDatasetSurfVolBatchLoader, UPDEtModelWrapper, and TrainingEngine connect
 via typed SurfVolBatch contracts and bidirectional output reconstruction.
 """
@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 # Ensure the repository root is on sys.path so src.training can be imported
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 

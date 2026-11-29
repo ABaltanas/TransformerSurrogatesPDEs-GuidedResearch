@@ -981,7 +981,7 @@ def test_optimizer_factory_dynamic_create() -> None:
 def test_write_parametros_txt_audit_file() -> None:
     """Test write_parametros_txt generation in temporal training script."""
     import argparse
-    from scripts.train_smart_temporal import write_parametros_txt
+    from scripts.training.smart.train_smart_temporal import write_parametros_txt
 
     temp_dir = Path(tempfile.mkdtemp(prefix="test_parametros_"))
     try:
@@ -1030,7 +1030,7 @@ def test_write_parametros_txt_audit_file() -> None:
 
 def test_fine_tuning_scheduler_and_audit():
     """Verify that fine-tuning with min_lr and pretrained_weights is accurately recorded in audit."""
-    from scripts.train_smart_temporal import write_parametros_txt
+    from scripts.training.smart.train_smart_temporal import write_parametros_txt
     import argparse
 
     temp_dir = Path(tempfile.mkdtemp(prefix="test_finetune_"))

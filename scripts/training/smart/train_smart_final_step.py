@@ -21,7 +21,7 @@ import torch
 from torch.utils.data import Dataset
 
 # Ensure repository root is on sys.path
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -161,7 +161,7 @@ def write_parametros_txt(
         "SMART SURROGATE MODEL - TRAINING CONFIGURATION AUDIT",
         "=" * 80,
         f"Timestamp:             {now_str}",
-        f"Execution Script:      scripts/train_smart_final_step.py",
+        f"Execution Script:      scripts/training/smart/train_smart_final_step.py",
         f"Data Directory:        {args.data_dir}",
         f"Models Directory:      {args.models_dir}",
         f"Results Directory:     {args.results_dir}",
