@@ -796,5 +796,5 @@ The classes and strategies specified in this architecture are organized in the c
 | **Persistence** | `TorchCheckpointHandler` | [`src/training/checkpoints.py`](file:///home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/src/training/checkpoints.py) |
 | **Telemetry & CLI** | `CliProgressMonitor`, `CompositeTelemetryLogger`, `WandbLogger` | [`src/training/loggers.py`](file:///home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/src/training/loggers.py) |
 | **Orchestration** | `TrainingEngine` | [`src/training/engine.py`](file:///home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/src/training/engine.py) |
-| **CLI Runner** | End-to-end training entry points | [`scripts/train_smart_final_step.py`](file:///home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/scripts/train_smart_final_step.py) |
+| **CLI Runner** | End-to-end training entry points | [`scripts/training/smart/train_smart_final_step.py`](file:///home/arturobaltanas/University/GuidedResearch/scripts/training/smart/train_smart_final_step.py) |
 | **Test Suite** | Unit tests for training pipeline and strategies | [`tests/test_training_engine.py`](file:///home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/tests/test_training_engine.py) |

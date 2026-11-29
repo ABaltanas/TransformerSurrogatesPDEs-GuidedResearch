@@ -231,7 +231,7 @@ def get_torch_module(self) -> nn.Module:
 
 ### Example 1: Final-Step (Steady-State) Training Setup
 
-In final-step training (e.g. [`scripts/train_smart_final_step.py`](file:///home/arturobaltanas/University/GuidedResearch/scripts/train_smart_final_step.py)), the model predicts final deformation without time conditioning:
+In final-step training (e.g. [`scripts/training/smart/train_smart_final_step.py`](file:///home/arturobaltanas/University/GuidedResearch/scripts/training/smart/train_smart_final_step.py)), the model predicts final deformation without time conditioning:
 
 ```python
 from src.training.wrappers.smart_wrapper import SMARTModelWrapper
@@ -261,7 +261,7 @@ print(f"Total Parameters: {sum(p.numel() for p in torch_module.parameters()):,}"
 
 ### Example 2: Time-Conditioned (Temporal) Trajectory Setup
 
-In time-dependent simulation training (e.g. [`scripts/train_smart_temporal.py`](file:///home/arturobaltanas/University/GuidedResearch/scripts/train_smart_temporal.py)), `parameter_channels=1` enables trajectory prediction as a function of simulation time $t \in [0, 1]$:
+In time-dependent simulation training (e.g. [`scripts/training/smart/train_smart_temporal.py`](file:///home/arturobaltanas/University/GuidedResearch/scripts/training/smart/train_smart_temporal.py)), `parameter_channels=1` enables trajectory prediction as a function of simulation time $t \in [0, 1]$:
 
 ```python
 smart_config = {
