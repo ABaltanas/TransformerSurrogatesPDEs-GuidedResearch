@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import pytest
 
-from scripts.run_parametric_study_temporal import (
+from scripts.training.smart.run_parametric_study_temporal import (
     format_value_for_slug,
     generate_run_slug,
     generate_study_summary,
@@ -177,3 +177,199 @@ def test_generate_study_summary() -> None:
             assert reader[0]["rank"] == "1"
             assert reader[0]["run_identifier"] == "latent_dim_256_num_blocks_6"
             assert float(reader[0]["best_val_loss"]) == pytest.approx(0.0489)
+
+
+# ==============================================================================
+# UPDET-KNN PARAMETRIC STUDY RUNNER TESTS
+# ==============================================================================
+
+
+def test_updet_format_value_and_slug() -> None:
+    """Test slug formatting for both scalars and uPDEt hierarchy lists."""
+    from scripts.training.updet.run_parametric_study_temporal import (
+        format_value_for_slug as updet_format,
+        generate_run_slug as updet_slug,
+    )
+
+    assert updet_format([64, 128]) == "64-128"
+    assert updet_format([2, 2, 2]) == "2-2-2"
+    assert updet_format(1e-4) == "1e-4"
+    assert updet_format(True) == "True"
+
+    slug = updet_slug(
+        ["dim", "num_layers", "lr"],
+        {"dim": [64, 128], "num_layers": [2, 2], "lr": 1e-4},
+    )
+    assert slug == "dim_64-128_num_layers_2-2_lr_1e-4"
+    assert updet_slug([], {"dim": [64, 128]}) == "single_run"
+
+
+def test_updet_identify_swept_parameters_with_hierarchy_lists() -> None:
+    """Flat hierarchy lists stay fixed; nested lists and scalar lists trigger sweeps."""
+    from scripts.training.updet.run_parametric_study_temporal import (
+        identify_swept_parameters as updet_identify,
+    )
+
+    config = {
+        "dim": [[64, 128], [128, 256]],   # Nested list -> swept
+        "num_layers": [2, 2],             # Flat list -> fixed hierarchy
+        "num_heads": [[4, 8]],            # Single-candidate nested list -> fixed
+        "strides": [4],                   # Flat list -> fixed
+        "lr": [1e-4, 5e-5],               # Scalar list -> swept
+        "epochs": 50,                     # Scalar -> fixed
+    }
+    swept_keys, swept_params, fixed_params = updet_identify(config)
+
+    assert swept_keys == ["dim", "lr"]
+    assert swept_params == {
+        "dim": [[64, 128], [128, 256]],
+        "lr": [1e-4, 5e-5],
+    }
+    assert fixed_params == {
+        "num_layers": [2, 2],
+        "num_heads": [4, 8],
+        "strides": [4],
+        "epochs": 50,
+    }
+
+
+def test_updet_validate_run_config() -> None:
+    """Validate hierarchy alignment, head divisibility, and stride length checks."""
+    from scripts.training.updet.run_parametric_study_temporal import (
+        validate_updet_run_config,
+    )
+
+    valid_2lvl = {
+        "dim": [64, 128],
+        "num_layers": [2, 2],
+        "num_heads": [4, 8],
+        "ball_size": [32, 32],
+        "strides": [4],
+        "unpool_knn_k": 4,
+    }
+    validate_updet_run_config(valid_2lvl)
+
+    valid_1lvl = {
+        "dim": [64],
+        "num_layers": [2],
+        "num_heads": [4],
+        "ball_size": [32],
+        "strides": None,
+        "unpool_knn_k": 4,
+    }
+    validate_updet_run_config(valid_1lvl)
+
+    # Mismatched num_layers length
+    with pytest.raises(ValueError, match="hierarchy length mismatch"):
+        validate_updet_run_config({**valid_2lvl, "num_layers": [2, 2, 2]})
+
+    # Non-divisible dim / num_heads
+    with pytest.raises(ValueError, match="divisible"):
+        validate_updet_run_config({**valid_2lvl, "num_heads": [3, 8]})
+
+    # Wrong strides length for 2-level hierarchy
+    with pytest.raises(ValueError, match="requires len\\(strides\\)=1"):
+        validate_updet_run_config({**valid_2lvl, "strides": [4, 4]})
+
+
+def test_updet_build_train_command() -> None:
+    """Verify multi-value hierarchy CLI flags, boolean flags, and auto-resume."""
+    from scripts.training.updet.run_parametric_study_temporal import build_train_command
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        models_dir = Path(tmpdir) / "models" / "uPDEt" / "exp1" / "dim_64-128"
+        models_dir.mkdir(parents=True)
+        (models_dir / "latest.pt").write_bytes(b"ckpt")
+
+        cfg = {
+            "data_dir": Path("data/processed/ds_plasticity_temporal"),
+            "models_dir": models_dir,
+            "results_dir": Path("results/TrainingAnalysis"),
+            "epochs": 40,
+            "batch_size": 32,
+            "optimizer": "lion",
+            "lr": 1e-4,
+            "min_lr": 1e-6,
+            "weight_decay": 1e-4,
+            "scheduler": "warmup_cosine",
+            "early_stopping_patience": 10,
+            "max_grad_norm": 1.0,
+            "cond_dim": 1,
+            "dim": [64, 128],
+            "num_layers": [2, 3],
+            "num_heads": [4, 8],
+            "ball_size": [32, 32],
+            "strides": [4],
+            "unpool_knn_k": 4,
+            "rotate": False,
+            "dropout": 0.05,
+            "mlp_ratio": 2.0,
+            "activation": "gelu",
+            "precision": "bf16",
+            "pad_2d_to_3d": True,
+            "use_checkpointing": True,
+            "device": "cuda",
+            "seed": 42,
+        }
+
+        cmd = build_train_command(cfg, python_executable="python")
+        assert cmd[1].endswith("scripts/training/updet/train_updet_temporal.py")
+        dim_idx = cmd.index("--dim")
+        assert cmd[dim_idx + 1 : dim_idx + 3] == ["64", "128"]
+        strides_idx = cmd.index("--strides")
+        assert cmd[strides_idx + 1] == "4"
+        assert "--no_rotate" in cmd
+        assert "--pad_2d_to_3d" in cmd
+        assert "--use_checkpointing" in cmd
+        assert "--early-stopping-patience" in cmd
+        assert "--resume" in cmd
+
+
+def test_updet_generate_study_summary_with_list_params() -> None:
+    """Verify CSV and Markdown leaderboards handle list-valued swept parameters cleanly."""
+    from scripts.training.updet.run_parametric_study_temporal import (
+        generate_study_summary as updet_summary,
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        exp_dir = Path(tmpdir) / "models" / "uPDEt" / "updet_exp1"
+        results = [
+            {
+                "run_slug": "dim_64-128_num_layers_2-2",
+                "status": "SUCCESS",
+                "dim": [64, 128],
+                "num_layers": [2, 2],
+                "best_val_loss": 0.0612,
+                "best_epoch": 30,
+                "final_train_loss": 0.0550,
+                "duration_seconds": 180.0,
+            },
+            {
+                "run_slug": "dim_128-256_num_layers_3-3",
+                "status": "SUCCESS",
+                "dim": [128, 256],
+                "num_layers": [3, 3],
+                "best_val_loss": 0.0421,
+                "best_epoch": 29,
+                "final_train_loss": 0.0390,
+                "duration_seconds": 310.5,
+            },
+        ]
+        updet_summary(
+            experiment_dir=exp_dir,
+            experiment_name="updet_exp1",
+            all_results=results,
+            swept_keys=["dim", "num_layers"],
+        )
+
+        csv_path = exp_dir / "parametric_study_summary.csv"
+        md_path = exp_dir / "parametric_study_summary.md"
+        assert csv_path.exists() and md_path.exists()
+
+        with open(csv_path, "r", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        assert len(rows) == 2
+        assert rows[0]["rank"] == "1"
+        assert rows[0]["dim"] == "128-256"
+        assert rows[0]["num_layers"] == "3-3"
+        assert float(rows[0]["best_val_loss"]) == pytest.approx(0.0421)

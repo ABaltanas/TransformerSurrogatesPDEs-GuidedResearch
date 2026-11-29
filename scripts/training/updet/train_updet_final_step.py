@@ -1,10 +1,12 @@
-"""Training script for the SMART surrogate model on ds_plasticity_onlyFinalStep.
+"""Training script for the uPDEt-KNN surrogate model on ds_plasticity_onlyFinalStep.
 
-Utilizes the modular TrainingEngine architecture and component strategies from src.training:
-- DieDatasetSurfVolBatchLoader for geometry and surface/volume partitioning
-- SMARTModelWrapper housing the SMART architecture
+Utilizes the modular TrainingEngine architecture and component strategies from
+src.training:
+- DieDatasetSurfVolBatchLoader for SurfVolBatch partitioning and bidirectional
+  output field reconstruction
+- UPDEtModelWrapper housing external/updet/updet.py (PointCloudModel)
 - RelativeL2LossEngine for relative Frobenius L2 error minimization
-- StandardOptimizer managing AdamW and CosineAnnealing scheduling
+- OptimizerFactory managing AdamW / Lion and LR scheduling
 - TorchCheckpointHandler for atomic disk persistence
 - CliProgressMonitor and JsonMetricsLogger for real-time progress and telemetry
 """
@@ -16,12 +18,13 @@ from pathlib import Path
 import sys
 import time
 from typing import Any, Dict, List, Optional
+
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 
 # Ensure repository root is on sys.path
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -31,13 +34,11 @@ from src.training import (
     DieDatasetSurfVolBatchLoader,
     EarlyStoppingKillSwitch,
     JsonMetricsLogger,
-    OptimizerController,
     OptimizerFactory,
     RelativeL2LossEngine,
-    SMARTModelWrapper,
-    StandardOptimizer,
     TorchCheckpointHandler,
     TrainingEngine,
+    UPDEtModelWrapper,
 )
 
 
@@ -76,7 +77,8 @@ class PlasticityPartitionDataset(Dataset):
         Returns
         -------
         Dict[str, np.ndarray]
-            Dictionary containing 'die_boundary', 'coords_initial', and 'displacements'.
+            Dictionary containing 'die_boundary', 'coords_initial', and
+            'displacements'.
         """
         return {
             "die_boundary": self.die_boundary[idx],
@@ -86,9 +88,9 @@ class PlasticityPartitionDataset(Dataset):
 
 
 def parse_args() -> argparse.Namespace:
-    """Parse command line arguments for SMART training."""
+    """Parse command line arguments for uPDEt-KNN training."""
     parser = argparse.ArgumentParser(
-        description="Train SMART surrogate on the 2D plasticity steady-state benchmark."
+        description="Train uPDEt-KNN surrogate on the 2D plasticity steady-state benchmark."
     )
     # Data paths
     parser.add_argument(
@@ -100,32 +102,127 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--models_dir",
         type=Path,
-        default=PROJECT_ROOT / "models" / "smart_plasticity_onlyFinalStep",
+        default=PROJECT_ROOT / "models" / "updet_plasticity_onlyFinalStep",
         help="Parent directory where checkpoints and training logs will be saved.",
     )
     parser.add_argument(
         "--results_dir",
         type=Path,
         default=PROJECT_ROOT / "results" / "TrainingAnalysis",
-        help="Base directory where training analysis and KPI charts will be saved (default: results/TrainingAnalysis).",
+        help="Base directory where training analysis and KPI charts will be saved.",
     )
     # Training hyperparameters
     parser.add_argument("--epochs", type=int, default=100, help="Number of training epochs.")
     parser.add_argument("--batch_size", type=int, default=16, help="Batch size per training step.")
-    parser.add_argument("--optimizer", type=str, default="adamw", choices=["adamw", "lion"], help="Optimization algorithm ('adamw' or 'lion').")
+    parser.add_argument(
+        "--optimizer",
+        type=str,
+        default="adamw",
+        choices=["adamw", "lion"],
+        help="Optimization algorithm ('adamw' or 'lion').",
+    )
     parser.add_argument("--lr", type=float, default=1e-4, help="Initial learning rate.")
-    parser.add_argument("--weight_decay", type=float, default=1e-4, help="AdamW / Lion weight decay.")
-    parser.add_argument("--scheduler", type=str, default="cosine", choices=["cosine", "plateau", "warmup_cosine", "none"], help="LR scheduler.")
-    parser.add_argument("--early-stopping-patience", type=int, default=None, dest="early_stopping_patience", help="Optional patience (epochs) for EarlyStoppingKillSwitch.")
-    parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Gradient clipping norm threshold.")
-    # SMART Architecture hyperparameters
-    parser.add_argument("--latent_dim", type=int, default=128, help="Latent feature dimension.")
-    parser.add_argument("--latent_geo_points", type=int, default=64, help="Points in coarse latent geometry.")
-    parser.add_argument("--subsampled_points", type=int, default=101, help="Points in subsampled geometry attention.")
-    parser.add_argument("--num_blocks", type=int, default=6, help="Number of encoder-decoder transformer blocks.")
-    parser.add_argument("--num_heads", type=int, default=8, help="Number of attention heads.")
+    parser.add_argument("--weight_decay", type=float, default=1e-4, help="Optimizer weight decay.")
+    parser.add_argument(
+        "--scheduler",
+        type=str,
+        default="cosine",
+        choices=["cosine", "plateau", "warmup_cosine", "none"],
+        help="LR scheduler strategy.",
+    )
+    parser.add_argument(
+        "--early-stopping-patience",
+        type=int,
+        default=None,
+        dest="early_stopping_patience",
+        help="Optional patience (epochs) for EarlyStoppingKillSwitch.",
+    )
+    parser.add_argument(
+        "--max_grad_norm",
+        type=float,
+        default=1.0,
+        help="Gradient clipping norm threshold.",
+    )
+    # uPDEt-KNN Architecture hyperparameters
+    parser.add_argument(
+        "--dim",
+        type=int,
+        nargs="+",
+        default=[64, 128],
+        help="Hidden feature dimensions per hierarchy level (e.g. 64 128).",
+    )
+    parser.add_argument(
+        "--num_layers",
+        type=int,
+        nargs="+",
+        default=[2, 2],
+        help="Transformer blocks per hierarchy level (e.g. 2 2).",
+    )
+    parser.add_argument(
+        "--num_heads",
+        type=int,
+        nargs="+",
+        default=[4, 8],
+        help="Attention heads per hierarchy level (e.g. 4 8).",
+    )
+    parser.add_argument(
+        "--ball_size",
+        type=int,
+        nargs="+",
+        default=[32, 32],
+        help="Ball partition sizes per hierarchy level (e.g. 32 32).",
+    )
+    parser.add_argument(
+        "--strides",
+        type=int,
+        nargs="+",
+        default=[4],
+        help="Down-pooling strides between hierarchy transitions (e.g. 4).",
+    )
+    parser.add_argument(
+        "--unpool_knn_k",
+        type=int,
+        default=4,
+        help="Number of coarse neighbors used in k-NN cross-attention unpooling.",
+    )
+    parser.add_argument("--dropout", type=float, default=0.0, help="Dropout rate.")
+    parser.add_argument("--mlp_ratio", type=float, default=2.0, help="MLP expansion ratio.")
+    parser.add_argument(
+        "--activation",
+        type=str,
+        default="gelu",
+        choices=["gelu", "relu", "silu", "leaky_relu"],
+        help="Non-linearity name.",
+    )
+    parser.add_argument(
+        "--precision",
+        type=str,
+        default="fp32",
+        choices=["fp32", "bf16", "fp16"],
+        help="Internal PointCloudModel precision mode (TrainingEngine AMP stays disabled).",
+    )
+    parser.add_argument(
+        "--no_rotate",
+        action="store_true",
+        help="Disable alternating rotated ball-tree partitions on odd layers.",
+    )
+    parser.add_argument(
+        "--pad_2d_to_3d",
+        action="store_true",
+        help="Append a zero z-coordinate inside UPDEtModelWrapper for 3D-only balltree builds.",
+    )
+    parser.add_argument(
+        "--use_checkpointing",
+        action="store_true",
+        help="Enable gradient checkpointing inside PointCloudModel blocks.",
+    )
     # Execution setup
-    parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu", help="Target device.")
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="cuda" if torch.cuda.is_available() else "cpu",
+        help="Target device (uPDEt FlashAttention requires CUDA).",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility.")
 
     return parser.parse_args()
@@ -138,7 +235,7 @@ def write_parametros_txt(
     kpis: Optional[Dict[str, Any]] = None,
     duration_s: Optional[float] = None,
 ) -> None:
-    """Create or update a detailed parametros.txt audit file for a single training run.
+    """Create or update a detailed parametros.txt audit file for a uPDEt run.
 
     Parameters
     ----------
@@ -158,45 +255,48 @@ def write_parametros_txt(
 
     lines = [
         "=" * 80,
-        "SMART SURROGATE MODEL - TRAINING CONFIGURATION AUDIT",
+        "UPDET-KNN SURROGATE MODEL - TRAINING CONFIGURATION AUDIT",
         "=" * 80,
         f"Timestamp:             {now_str}",
-        f"Execution Script:      scripts/train_smart_final_step.py",
+        "Execution Script:      scripts/training/updet/train_updet_final_step.py",
         f"Data Directory:        {args.data_dir}",
         f"Models Directory:      {args.models_dir}",
         f"Results Directory:     {args.results_dir}",
+        "-" * 80,
+        "TRAINING & OPTIMIZATION CONFIGURATION:",
+        f"  epochs:                       {args.epochs}",
+        f"  batch_size:                   {args.batch_size}",
+        f"  optimizer:                    {args.optimizer}",
+        f"  lr:                           {args.lr}",
+        f"  weight_decay:                 {args.weight_decay}",
+        f"  scheduler:                    {args.scheduler}",
+        f"  early_stopping_patience:      {args.early_stopping_patience}",
+        f"  max_grad_norm:                {args.max_grad_norm}",
+        f"  device:                       {args.device}",
+        f"  seed:                         {args.seed}",
+        "-" * 80,
+        "UPDET-KNN ARCHITECTURE CONFIGURATION:",
+        "  spatial_dim:                  2",
+        f"  pad_2d_to_3d:                 {args.pad_2d_to_3d}",
+        "  in_channels:                  0",
+        "  out_channels:                 2",
+        "  surface_channels:             2",
+        "  volume_channels:              2",
+        "  cond_dim:                     0",
+        f"  dim:                          {args.dim}",
+        f"  num_layers:                   {args.num_layers}",
+        f"  num_heads:                    {args.num_heads}",
+        f"  ball_size:                    {args.ball_size}",
+        f"  strides:                      {args.strides}",
+        f"  unpool_knn_k:                 {args.unpool_knn_k}",
+        f"  rotate:                       {not args.no_rotate}",
+        f"  dropout:                      {args.dropout}",
+        f"  mlp_ratio:                    {args.mlp_ratio}",
+        f"  activation:                   {args.activation}",
+        f"  precision:                    {args.precision}",
+        f"  use_checkpointing:            {args.use_checkpointing}",
     ]
 
-    # Training and Optimization configuration
-    lines.append("-" * 80)
-    lines.append("TRAINING & OPTIMIZATION CONFIGURATION:")
-    lines.append(f"  epochs:                       {args.epochs}")
-    lines.append(f"  batch_size:                   {args.batch_size}")
-    lines.append(f"  optimizer:                    {args.optimizer}")
-    lines.append(f"  lr:                           {args.lr}")
-    lines.append(f"  weight_decay:                 {args.weight_decay}")
-    lines.append(f"  scheduler:                    {args.scheduler}")
-    lines.append(f"  early_stopping_patience:      {args.early_stopping_patience}")
-    lines.append(f"  max_grad_norm:                {args.max_grad_norm}")
-    lines.append(f"  device:                       {args.device}")
-    lines.append(f"  seed:                         {args.seed}")
-
-    # SMART Architecture configuration
-    lines.append("-" * 80)
-    lines.append("SMART ARCHITECTURE CONFIGURATION:")
-    lines.append(f"  spatial_dim:                  2")
-    lines.append(f"  surface_channels:             2")
-    lines.append(f"  volume_channels:              2")
-    lines.append(f"  parameter_channels:           0")
-    lines.append(f"  latent_dim:                   {args.latent_dim}")
-    lines.append(f"  latent_geo_points:            {args.latent_geo_points}")
-    lines.append(f"  subsampled_points:            {args.subsampled_points}")
-    lines.append(f"  num_blocks:                   {args.num_blocks}")
-    lines.append(f"  num_heads:                    {args.num_heads}")
-    lines.append(f"  pos_scale_factor:             1000.0")
-    lines.append(f"  dropout:                      0.0")
-
-    # Telemetry and outcome
     if summary is not None or kpis is not None:
         lines.append("-" * 80)
         lines.append("TRAINING OUTCOME & TELEMETRY:")
@@ -205,7 +305,9 @@ def write_parametros_txt(
         if kpis and "best_epoch" in kpis:
             lines.append(f"  Best Checkpoint Epoch:        {kpis['best_epoch']} / {args.epochs}")
         if kpis and "val_loss_reduction_pct" in kpis:
-            lines.append(f"  Total Val Loss Reduction:     {kpis['val_loss_reduction_pct']:.1f}%")
+            lines.append(
+                f"  Total Val Loss Reduction:     {kpis['val_loss_reduction_pct']:.1f}%"
+            )
         if duration_s is not None:
             lines.append(f"  Elapsed Wall-Clock Time:      {duration_s:.1f} s")
         if summary and "best_checkpoint" in summary:
@@ -218,18 +320,24 @@ def write_parametros_txt(
 
 
 def main() -> None:
-    """Execute surrogate model training workflow."""
+    """Execute uPDEt-KNN surrogate model training workflow."""
     args = parse_args()
 
-    # 1. Reproducibility
+    # 1. Reproducibility & Hardware Validation
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
 
     device = torch.device(args.device)
+    if device.type != "cuda":
+        raise RuntimeError(
+            "uPDEt-KNN requires a CUDA device with FlashAttention and bf16 support "
+            f"(received --device '{args.device}')."
+        )
+
     print("=" * 80)
-    print("SMART SURROGATE MODEL TRAINING: 2D PLASTICITY FINAL STEP")
+    print("UPDET-KNN SURROGATE MODEL TRAINING: 2D PLASTICITY FINAL STEP")
     print(f"Target Hardware Device: {device}")
     print(f"Data Directory:         {args.data_dir}")
     print(f"Models Save Directory:  {args.models_dir}")
@@ -242,12 +350,9 @@ def main() -> None:
     with open(stats_path, "r", encoding="utf-8") as f:
         stats = json.load(f)
 
-    # 3. Create Datasets and DataModule-style BatchLoader
-    train_npz = args.data_dir / "train.npz"
-    val_npz = args.data_dir / "val.npz"
-
-    train_dataset = PlasticityPartitionDataset(train_npz)
-    val_dataset = PlasticityPartitionDataset(val_npz)
+    # 3. Create Datasets and Bidirectional DataModule-style BatchLoader
+    train_dataset = PlasticityPartitionDataset(args.data_dir / "train.npz")
+    val_dataset = PlasticityPartitionDataset(args.data_dir / "val.npz")
 
     batch_loader = DieDatasetSurfVolBatchLoader(
         train_samples=train_dataset,
@@ -266,29 +371,37 @@ def main() -> None:
         f"({len(batch_loader.get_val_loader())} batches)"
     )
 
-    # 4. Instantiate SMART ModelWrapper
-    smart_config = {
+    # 4. Instantiate UPDEtModelWrapper
+    strides: Optional[List[int]] = None if len(args.dim) == 1 else list(args.strides)
+    updet_config: Dict[str, Any] = {
         "spatial_dim": 2,
+        "pad_2d_to_3d": args.pad_2d_to_3d,
+        "in_channels": 0,
+        "out_channels": 2,
         "surface_channels": 2,
         "volume_channels": 2,
-        "parameter_channels": 0,
-        "latent_dim": args.latent_dim,
-        "latent_geometry_points": args.latent_geo_points,
-        "subsampled_geometry_points": args.subsampled_points,
-        "num_encoder_decoder_blocks": args.num_blocks,
+        "cond_dim": 0,
+        "dim": args.dim,
+        "num_layers": args.num_layers,
         "num_heads": args.num_heads,
-        "pos_scale_factor": 1000.0,
-        "dropout": 0.0,
+        "ball_size": args.ball_size,
+        "strides": strides,
+        "rotate": not args.no_rotate,
+        "dropout": args.dropout,
+        "activation": args.activation,
+        "mlp_ratio": args.mlp_ratio,
+        "unpool_knn_k": args.unpool_knn_k,
+        "precision": args.precision,
+        "use_checkpointing": args.use_checkpointing,
     }
 
-    model_wrapper = SMARTModelWrapper(config=smart_config)
+    model_wrapper = UPDEtModelWrapper(config=updet_config)
     torch_module = model_wrapper.get_torch_module()
     total_params = sum(p.numel() for p in torch_module.parameters())
-    print(f"Initialized SMART Model: {total_params:,} parameters")
+    print(f"Initialized uPDEt-KNN Model: {total_params:,} parameters")
 
     # 5. Build Training Components
     loss_engine = RelativeL2LossEngine()
-
     scheduler_type = None if args.scheduler == "none" else args.scheduler
     kill_switch = (
         EarlyStoppingKillSwitch(patience=args.early_stopping_patience)
@@ -314,7 +427,7 @@ def main() -> None:
     json_logger = JsonMetricsLogger(log_file=args.models_dir / "training_metrics.jsonl")
     composite_logger = CompositeTelemetryLogger([cli_logger, json_logger])
 
-    # 6. Initialize Orchestrator
+    # 6. Initialize Orchestrator (keep use_amp=False; PointCloudModel manages precision)
     engine = TrainingEngine(
         model_wrapper=model_wrapper,
         batch_loader=batch_loader,
@@ -322,6 +435,7 @@ def main() -> None:
         optimizer=optimizer,
         checkpointer=checkpointer,
         logger=composite_logger,
+        use_amp=False,
     )
 
     # 7. Execute Training Loop
@@ -348,7 +462,7 @@ def main() -> None:
     analysis_output_dir = (
         args.results_dir
         / dataset_name
-        / "SMART"
+        / "uPDEt"
         / training_params
         / experiment_name
     )
@@ -357,18 +471,24 @@ def main() -> None:
     kpis = None
     metrics_file = args.models_dir / "training_metrics.jsonl"
     if metrics_file.exists():
-        print(f"\nAnalyzing training dynamics and generating KPI charts in {analysis_output_dir}...")
+        print(
+            f"\nAnalyzing training dynamics and generating KPI charts in "
+            f"{analysis_output_dir}..."
+        )
         analyzer = TrainingTelemetryAnalyzer()
         analysis_result = analyzer.analyze_and_export(
             metrics_file=metrics_file,
             output_dir=analysis_output_dir,
         )
         kpis = analysis_result["training_kpis"]
-        print(f"Optimal Checkpoint Epoch: Epoch {kpis['best_epoch']} (Val Rel-L2: {kpis['best_val_loss']:.4e})")
+        print(
+            f"Optimal Checkpoint Epoch: Epoch {kpis['best_epoch']} "
+            f"(Val Rel-L2: {kpis['best_val_loss']:.4e})"
+        )
         print(f"Total Val Loss Reduction: {kpis['val_loss_reduction_pct']:.1f}%")
         print(f"Training Artifacts Saved: {analysis_output_dir}")
 
-    # 9. Update Audit Trail (parametros.txt) with final outcome in models and results
+    # 9. Update Audit Trail (parametros.txt) in models and results directories
     write_parametros_txt(
         file_path=args.models_dir / "parametros.txt",
         args=args,
@@ -388,4 +508,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

@@ -7,7 +7,7 @@ and exports structured JSON and Markdown study reports to `results/DatasetAnalys
 
 Usage:
 ------
-.venv/bin/python scripts/DatasetAnalysis/generate_analysis_temporal.py \
+.venv/bin/python scripts/dataset_analysis/generate_analysis_temporal.py \
     --data_dir data/processed/ds_plasticity_temporal \
     --output_dir results/DatasetAnalysis/ds_plasticity_temporal \
     --sample_sims 0 1 5 12

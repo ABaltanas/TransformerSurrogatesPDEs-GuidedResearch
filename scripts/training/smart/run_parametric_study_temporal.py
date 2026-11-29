@@ -16,10 +16,10 @@ benchmark leaderboard (`parametric_study_summary.md` and `.csv`) is generated.
 Usage:
 ------
 # 1. Edit PARAMETRIC_CONFIG below to specify desired scalar values or sweep lists `[...]`, then:
-python scripts/run_parametric_study_temporal.py
+python scripts/training/smart/run_parametric_study_temporal.py
 
 # 2. Or override settings directly via command line:
-python scripts/run_parametric_study_temporal.py --experiment_name experiment1 --dry_run
+python scripts/training/smart/run_parametric_study_temporal.py --experiment_name experiment1 --dry_run
 """
 
 import argparse
@@ -35,7 +35,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import torch
 
 # Ensure repository root is on sys.path
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -382,7 +382,7 @@ def execute_single_training_run(
     results_dir = Path(run_config["results_dir"])
     models_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Audit trail (parametros.txt) is generated automatically by scripts/train_smart_temporal.py
+    # 1. Audit trail (parametros.txt) is generated automatically by scripts/training/smart/train_smart_temporal.py
     param_txt_path = models_dir / "parametros.txt"
 
     # 2. Check if run has already completed in a prior execution
@@ -411,8 +411,8 @@ def execute_single_training_run(
         status = "SUCCESS"
         error_msg = None
     else:
-        # Build CLI arguments for scripts/train_smart_temporal.py
-        train_script = PROJECT_ROOT / "scripts" / "train_smart_temporal.py"
+        # Build CLI arguments for scripts/training/smart/train_smart_temporal.py
+        train_script = PROJECT_ROOT / "scripts" / "training" / "smart" / "train_smart_temporal.py"
         cmd = [
             sys.executable,
             str(train_script),

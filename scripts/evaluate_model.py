@@ -43,7 +43,9 @@ from src.evaluation import (
     StatisticalDenormalizer,
 )
 from src.training.batch_loaders import DieDatasetSurfVolBatchLoader
+from src.training.interfaces import ModelWrapper
 from src.training.wrappers.smart_wrapper import SMARTModelWrapper
+from src.training.wrappers.updet_wrapper import UPDEtModelWrapper
 
 
 class PlasticityPartitionDataset(Dataset):
@@ -180,6 +182,7 @@ def plot_displacement_contours(
     output_path: Path,
     sample_idx: int = 0,
     title: Optional[str] = None,
+    model_name: str = "SMART",
 ) -> Path:
     """Export contour visualization comparing ground truth, surrogate, and error.
 
@@ -258,7 +261,7 @@ def plot_displacement_contours(
     cf2 = ax2.contourf(x_pred, y_pred, mag_pred, levels=50, cmap="viridis", vmin=0.0, vmax=vmax)
     ax2.plot(die_x, die_y_stroked, "r--", linewidth=1.8, label=f"Rigid Die (Stroke={stroke:.2f} mm)")
     ax2.plot(x0[:, 0], y0[:, 0], color="gray", linestyle=":", linewidth=1.2, alpha=0.8, label="Initial Outline (t=0)")
-    ax2.set_title(f"SMART Predicted ||u|| [mm]\nPeak = {np.max(mag_pred):.2f} mm", fontsize=11, fontweight="bold")
+    ax2.set_title(f"{model_name} Predicted ||u|| [mm]\nPeak = {np.max(mag_pred):.2f} mm", fontsize=11, fontweight="bold")
     ax2.set_xlabel("X Coordinate [mm]")
     ax2.legend(loc="lower right", fontsize=8)
     fig.colorbar(cf2, ax=ax2, label="Displacement [mm]")
@@ -300,6 +303,7 @@ def plot_temporal_trajectory_grid(
     target_sim_id: int,
     output_path: Path,
     title: Optional[str] = None,
+    model_name: str = "SMART",
 ) -> Path:
     """Render 5x3 multi-timestep trajectory rollout matrix comparison for a single simulation.
 
@@ -364,7 +368,7 @@ def plot_temporal_trajectory_grid(
         ax1.plot(die_x, die_y_st, "r--", linewidth=1.5)
         ax1.plot(x0[:, 0], y0[:, 0], color="gray", linestyle=":", linewidth=1.0, alpha=0.7)
         if row_i == 0:
-            ax1.set_title("SMART Predicted ||u|| [mm]", fontsize=11, fontweight="bold")
+            ax1.set_title(f"{model_name} Predicted ||u|| [mm]", fontsize=11, fontweight="bold")
 
         # Col 2: Error
         ax2 = axes[row_i, 2]
@@ -508,8 +512,156 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Conditioning parameter channels (auto-detected from test partition if None).",
     )
+    # uPDEt-KNN Architecture hyperparameters (used when --model_name is uPDEt)
+    parser.add_argument(
+        "--updet_dim",
+        type=int,
+        nargs="+",
+        default=[64, 128],
+        help="uPDEt hidden feature dimensions per hierarchy level.",
+    )
+    parser.add_argument(
+        "--updet_num_layers",
+        type=int,
+        nargs="+",
+        default=[2, 2],
+        help="uPDEt transformer layers per hierarchy level.",
+    )
+    parser.add_argument(
+        "--updet_num_heads",
+        type=int,
+        nargs="+",
+        default=[4, 8],
+        help="uPDEt attention heads per hierarchy level.",
+    )
+    parser.add_argument(
+        "--updet_ball_size",
+        type=int,
+        nargs="+",
+        default=[32, 32],
+        help="uPDEt ball partition sizes per hierarchy level.",
+    )
+    parser.add_argument(
+        "--updet_strides",
+        type=int,
+        nargs="+",
+        default=[4],
+        help="uPDEt down-pooling strides between hierarchy transitions.",
+    )
+    parser.add_argument(
+        "--updet_unpool_knn_k",
+        type=int,
+        default=4,
+        help="uPDEt number of coarse neighbors for k-NN unpooling.",
+    )
+    parser.add_argument(
+        "--updet_precision",
+        type=str,
+        default="fp32",
+        choices=["fp32", "bf16", "fp16"],
+        help="uPDEt internal precision mode.",
+    )
+    parser.add_argument(
+        "--updet_dropout",
+        type=float,
+        default=0.0,
+        help="uPDEt dropout probability.",
+    )
+    parser.add_argument(
+        "--updet_mlp_ratio",
+        type=float,
+        default=2.0,
+        help="uPDEt MLP expansion ratio.",
+    )
+    parser.add_argument(
+        "--updet_activation",
+        type=str,
+        default="gelu",
+        choices=["gelu", "relu", "silu", "leaky_relu"],
+        help="uPDEt activation function.",
+    )
+    parser.add_argument(
+        "--updet_no_rotate",
+        action="store_true",
+        help="Disable alternating rotated ball-tree partitions in uPDEt.",
+    )
+    parser.add_argument(
+        "--updet_pad_2d_to_3d",
+        action="store_true",
+        help="Enable 2D-to-3D zero-padding inside UPDEtModelWrapper.",
+    )
 
     return parser.parse_args()
+
+
+def build_model_wrapper(
+    args: argparse.Namespace,
+    parameter_channels: int,
+) -> ModelWrapper:
+    """Instantiate the configured ModelWrapper matching ``args.model_name``.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed CLI evaluation arguments.
+    parameter_channels : int
+        Number of global conditioning channels (e.g., 0 steady-state, 1 temporal).
+
+    Returns
+    -------
+    ModelWrapper
+        Instantiated ``SMARTModelWrapper`` or ``UPDEtModelWrapper``.
+
+    Raises
+    ------
+    ValueError
+        If ``args.model_name`` is not a supported architecture identifier.
+    """
+    normalized = args.model_name.strip().lower()
+    if normalized in {"updet", "updet-knn", "updet_knn"}:
+        strides = None if len(args.updet_dim) == 1 else list(args.updet_strides)
+        updet_config: Dict[str, Any] = {
+            "spatial_dim": 2,
+            "pad_2d_to_3d": args.updet_pad_2d_to_3d,
+            "in_channels": 0,
+            "out_channels": 2,
+            "surface_channels": 2,
+            "volume_channels": 2,
+            "cond_dim": parameter_channels,
+            "dim": args.updet_dim,
+            "num_layers": args.updet_num_layers,
+            "num_heads": args.updet_num_heads,
+            "ball_size": args.updet_ball_size,
+            "strides": strides,
+            "rotate": not args.updet_no_rotate,
+            "dropout": args.updet_dropout,
+            "activation": args.updet_activation,
+            "mlp_ratio": args.updet_mlp_ratio,
+            "unpool_knn_k": args.updet_unpool_knn_k,
+            "precision": args.updet_precision,
+        }
+        return UPDEtModelWrapper(config=updet_config)
+
+    if normalized == "smart":
+        smart_config: Dict[str, Any] = {
+            "spatial_dim": 2,
+            "surface_channels": 2,
+            "volume_channels": 2,
+            "parameter_channels": parameter_channels,
+            "latent_dim": args.latent_dim,
+            "latent_geometry_points": args.latent_geo_points,
+            "subsampled_geometry_points": args.subsampled_points,
+            "num_encoder_decoder_blocks": args.num_blocks,
+            "num_heads": args.num_heads,
+            "pos_scale_factor": 1000.0,
+            "dropout": 0.0,
+        }
+        return SMARTModelWrapper(config=smart_config)
+
+    raise ValueError(
+        f"Unsupported --model_name '{args.model_name}'. "
+        "Supported architectures: 'SMART', 'uPDEt'."
+    )
 
 
 def main() -> None:
@@ -593,21 +745,8 @@ def main() -> None:
         parameter_channels = 1 if test_dataset.time_params is not None else 0
     print(f"Conditioning Channels:    parameter_channels={parameter_channels}")
 
-    # 5. Instantiate SMART ModelWrapper
-    smart_config = {
-        "spatial_dim": 2,
-        "surface_channels": 2,
-        "volume_channels": 2,
-        "parameter_channels": parameter_channels,
-        "latent_dim": args.latent_dim,
-        "latent_geometry_points": args.latent_geo_points,
-        "subsampled_geometry_points": args.subsampled_points,
-        "num_encoder_decoder_blocks": args.num_blocks,
-        "num_heads": args.num_heads,
-        "pos_scale_factor": 1000.0,
-        "dropout": 0.0,
-    }
-    model_wrapper = SMARTModelWrapper(config=smart_config)
+    # 5. Instantiate ModelWrapper according to --model_name
+    model_wrapper = build_model_wrapper(args, parameter_channels=parameter_channels)
 
     # 6. Instantiate Modular EvaluationEngine Subsystem
     engine = EvaluationEngine(
@@ -688,6 +827,7 @@ def main() -> None:
             output_path=plot_path,
             sample_idx=primary_idx,
             title=primary_title,
+            model_name=model_name,
         )
         summary["exported_artifacts"]["contour_plot"] = str(plot_path)
 
@@ -708,6 +848,7 @@ def main() -> None:
                         output_path=s_path,
                         sample_idx=s_idx,
                         title=s_title,
+                        model_name=model_name,
                     )
             # 2. Diverse simulation samples at final step
             unique_sims = np.unique(sim_idx)
@@ -725,6 +866,7 @@ def main() -> None:
                         output_path=s_path,
                         sample_idx=s_idx,
                         title=s_title,
+                        model_name=model_name,
                     )
             # 3. Diverse simulation samples at intermediate step (step 10, t*=0.526)
             for k, sid in enumerate(unique_sims[:4]):
@@ -741,6 +883,7 @@ def main() -> None:
                         output_path=s_path,
                         sample_idx=s_idx,
                         title=s_title,
+                        model_name=model_name,
                     )
 
             # 4. Spatiotemporal Trajectory Evolution Grid Panels
@@ -757,6 +900,7 @@ def main() -> None:
                     target_sim_id=int(sid),
                     output_path=t_panel_path,
                     title=f"Spatiotemporal Trajectory Rollout: Simulation {sid} (Test Sample {k:02d})",
+                    model_name=model_name,
                 )
                 if k == 0:
                     import shutil

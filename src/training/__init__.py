@@ -42,6 +42,7 @@ from src.training.optimizers import (
     StandardOptimizer,
 )
 from src.training.wrappers.smart_wrapper import SMARTModelWrapper
+from src.training.wrappers.updet_wrapper import UPDEtModelWrapper
 
 __all__ = [
     # Batch Contracts
@@ -60,6 +61,7 @@ __all__ = [
     "StandardBatchLoader",
     # Concrete Wrappers
     "SMARTModelWrapper",
+    "UPDEtModelWrapper",
     # Concrete Losses
     "RelativeL2LossEngine",
     "MSELossEngine",

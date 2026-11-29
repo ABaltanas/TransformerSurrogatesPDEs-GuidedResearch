@@ -1,6 +1,6 @@
 # Dataset Analysis & Visualization Scripts Documentation
 
-This document describes the utilities located in `scripts/DatasetAnalysis/` used for diagnostic visualization, statistical profiling, physical consistency validation, and interactive exploration of surrogate PDE datasets.
+This document describes the utilities located in `scripts/dataset_analysis/` used for diagnostic visualization, statistical profiling, physical consistency validation, and interactive exploration of surrogate PDE datasets.
 
 ---
 
@@ -8,10 +8,9 @@ This document describes the utilities located in `scripts/DatasetAnalysis/` used
 
 | Script | Purpose | Supported Formulations | Default Output Directory |
 | :--- | :--- | :--- | :--- |
-| [`plot_random_samples.py`](../../scripts/DatasetAnalysis/plot_random_samples.py) | Quick visual diagnostics & telemetry verification for random samples. | Native 5D, Unrolled 4D Temporal, Static 4D | `results/DatasetAnalysis/<dataset_name>/` |
-| [`generate_analysis_temporal.py`](../../scripts/DatasetAnalysis/generate_analysis_temporal.py) | Comprehensive continuum mechanics validation, KPI trajectories, and interactive HTML. | Unrolled 4D Temporal (`ds_plasticity_temporal`) | `results/DatasetAnalysis/ds_plasticity_temporal/` |
-| [`generate_analysis_onlyFinalStep.py`](../../scripts/DatasetAnalysis/generate_analysis_onlyFinalStep.py) | Verification & visualization suite for static final-step elastoplastic datasets. | Static 4D (`ds_plasticity_onlyFinalStep`) | `results/DatasetAnalysis/ds_plasticity_onlyFinalStep/` |
-| [`analyzeDS_plasticity.py`](../../scripts/DatasetAnalysis/analyzeDS_plasticity.py) | Statistical characterization and sample plotting for raw 5D trajectories. | Native 5D (`ds_plasticity_nochange`) | `results/DatasetAnalysis/ds_plasticity_nochange/` |
+| [`plot_random_samples.py`](../../scripts/dataset_analysis/plot_random_samples.py) | Quick visual diagnostics & telemetry verification for random samples. | Native 5D, Unrolled 4D Temporal, Static 4D | `results/DatasetAnalysis/<dataset_name>/` |
+| [`generate_analysis_temporal.py`](../../scripts/dataset_analysis/generate_analysis_temporal.py) | Comprehensive continuum mechanics validation, KPI trajectories, and interactive HTML. | Unrolled 4D Temporal (`ds_plasticity_temporal`) | `results/DatasetAnalysis/ds_plasticity_temporal/` |
+| [`generate_analysis_onlyFinalStep.py`](../../scripts/dataset_analysis/generate_analysis_onlyFinalStep.py) | Verification & visualization suite for static final-step elastoplastic datasets. | Static 4D (`ds_plasticity_onlyFinalStep`) | `results/DatasetAnalysis/ds_plasticity_onlyFinalStep/` |
 
 ---
 
@@ -45,10 +44,10 @@ Designed to be an unopinionated diagnostic tool. Every generated PNG includes an
 **Usage Examples:**
 ```bash
 # Plot 3 random temporal simulations across all 20 time increments:
-python scripts/DatasetAnalysis/plot_random_samples.py data/processed/ds_plasticity_temporal --num_samples 3 --seed 42
+python scripts/dataset_analysis/plot_random_samples.py data/processed/ds_plasticity_temporal --num_samples 3 --seed 42
 
 # Plot 3 random samples from static final step dataset:
-python scripts/DatasetAnalysis/plot_random_samples.py data/processed/ds_plasticity_onlyFinalStep --num_samples 3 --seed 42
+python scripts/dataset_analysis/plot_random_samples.py data/processed/ds_plasticity_onlyFinalStep --num_samples 3 --seed 42
 ```
 
 ### 2. `generate_analysis_temporal.py`
@@ -60,7 +59,7 @@ Generates publication-quality physical continuum diagnostics (300 DPI) and an in
 
 **Usage Example:**
 ```bash
-python scripts/DatasetAnalysis/generate_analysis_temporal.py \
+python scripts/dataset_analysis/generate_analysis_temporal.py \
     --data_dir data/processed/ds_plasticity_temporal \
     --output_dir results/DatasetAnalysis/ds_plasticity_temporal
 ```
