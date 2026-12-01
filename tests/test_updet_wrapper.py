@@ -1,15 +1,18 @@
 """Unit and integration tests for UPDEtModelWrapper and SurfVolBatch reuse."""
 
 import importlib.util
+import math
 from pathlib import Path
 import shutil
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from einops import rearrange
 import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import Dataset
 
 from src.evaluation.denormalizer import StatisticalDenormalizer
@@ -32,7 +35,8 @@ from src.training.losses import (
     RelativeL2LossEngine,
 )
 from src.training.optimizers import OptimizerFactory
-from src.training.wrappers.updet_wrapper import UPDEtModelWrapper
+from src.training.wrappers import updet_wrapper as updet_wrapper_module
+from src.training.wrappers.updet_wrapper import UPDEtModelWrapper, _UPDEtModelBuilder
 
 
 class DummyPlasticityDataset(Dataset):
@@ -165,15 +169,71 @@ class StubPointCloudModel(nn.Module):
 
 
 def _real_updet_cuda_available() -> bool:
-    """Return True only when CUDA, bf16, balltree, and flash_attn are all present."""
+    """Return True when CUDA and balltree are present (works on Pascal and Ampere+)."""
     if not torch.cuda.is_available():
         return False
-    if not torch.cuda.is_bf16_supported():
-        return False
-    return (
-        importlib.util.find_spec("balltree") is not None
-        and importlib.util.find_spec("flash_attn") is not None
-    )
+    return importlib.util.find_spec("balltree") is not None
+
+
+def _deterministic_prepare_tree(
+    pos: torch.Tensor,
+    batch_idx: torch.Tensor,
+    strides: List[int],
+    ball_sizes: List[int],
+    rotate: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, List[torch.Tensor], torch.Tensor]:
+    """Deterministic power-of-two tree partition stand-in for CPU unit tests."""
+    device = pos.device
+    num_batches = int(batch_idx.max().item()) + 1
+    points_per_batch = pos.shape[0] // num_batches
+
+    total_stride = 1
+    for stride in strides:
+        total_stride *= int(stride)
+    required_multiple = max(int(ball_sizes[0]), total_stride * int(ball_sizes[-1]))
+    padded_n = 1
+    while padded_n < max(points_per_batch, required_multiple):
+        padded_n *= 2
+
+    tree_idx_parts: List[torch.Tensor] = []
+    tree_mask_parts: List[torch.Tensor] = []
+    for b in range(num_batches):
+        base = b * points_per_batch
+        valid_idx = torch.arange(base, base + points_per_batch, device=device)
+        pad_count = padded_n - points_per_batch
+        pad_idx = torch.full((pad_count,), base, dtype=torch.long, device=device)
+        tree_idx_parts.append(torch.cat([valid_idx, pad_idx], dim=0))
+        tree_mask_parts.append(
+            torch.cat(
+                [
+                    torch.ones(points_per_batch, dtype=torch.bool, device=device),
+                    torch.zeros(pad_count, dtype=torch.bool, device=device),
+                ],
+                dim=0,
+            )
+        )
+
+    tree_idx = torch.cat(tree_idx_parts, dim=0)
+    tree_mask = torch.cat(tree_mask_parts, dim=0)
+    tree_bwd_idx = torch.argsort(tree_idx[tree_mask])
+
+    tree_idx_rot: List[torch.Tensor] = []
+    if rotate:
+        curr_n = padded_n
+        for level_idx in range(len(ball_sizes)):
+            rot_parts = []
+            for b in range(num_batches):
+                base = b * curr_n
+                perm = torch.roll(
+                    torch.arange(base, base + curr_n, device=device),
+                    shifts=1,
+                )
+                rot_parts.append(perm)
+            tree_idx_rot.append(torch.cat(rot_parts, dim=0))
+            if level_idx < len(strides):
+                curr_n //= int(strides[level_idx])
+
+    return tree_idx, tree_mask, tree_idx_rot, tree_bwd_idx
 
 
 def test_updet_wrapper_contract_and_native_forward() -> None:
@@ -472,9 +532,231 @@ def test_updet_wrapper_training_engine_and_inference_end_to_end() -> None:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def test_updet_builder_backend_and_precision_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _UPDEtModelBuilder hardware detection, validation, and precision policy."""
+    with pytest.raises(ValueError, match="Unsupported attention_backend"):
+        _UPDEtModelBuilder.resolve_backend("invalid_backend")
+
+    with pytest.raises(ValueError, match="Unsupported attention_backend"):
+        UPDEtModelWrapper(
+            config={"attention_backend": "invalid_backend"},
+            model_cls=StubPointCloudModel,
+        )
+
+    # Pre-Ampere / missing flash_attn -> auto selects sdpa
+    monkeypatch.setattr(
+        updet_wrapper_module, "_cuda_ampere_bf16_available", lambda device=None: False
+    )
+    monkeypatch.setattr(updet_wrapper_module, "_flash_attn_available", lambda: False)
+    assert _UPDEtModelBuilder.resolve_backend("auto") == "sdpa"
+    assert _UPDEtModelBuilder.resolve_backend("flash") == "flash"
+    assert _UPDEtModelBuilder.resolve_backend("sdpa") == "sdpa"
+
+    # bf16 automatically downgrades to fp32 with UserWarning when Ampere bf16 unavailable
+    with pytest.warns(UserWarning, match="Downgrading precision to 'fp32'"):
+        resolved_prec = _UPDEtModelBuilder.resolve_precision("bf16", "sdpa")
+    assert resolved_prec == "fp32"
+
+    # fp16 emits GP102 throughput warning on Pascal SM 6.1
+    monkeypatch.setattr(
+        updet_wrapper_module, "_is_pascal_gp102", lambda device=None: True
+    )
+    with pytest.warns(UserWarning, match="1/64th of FP32 throughput"):
+        assert _UPDEtModelBuilder.resolve_precision("fp16", "sdpa") == "fp16"
+
+    # Ampere+ with flash_attn -> auto selects flash for CUDA, but sdpa for explicit CPU
+    monkeypatch.setattr(
+        updet_wrapper_module, "_cuda_ampere_bf16_available", lambda device=None: True
+    )
+    monkeypatch.setattr(updet_wrapper_module, "_flash_attn_available", lambda: True)
+    assert _UPDEtModelBuilder.resolve_backend("auto", device=torch.device("cuda")) == "flash"
+    assert _UPDEtModelBuilder.resolve_backend("auto", device=torch.device("cpu")) == "sdpa"
+    assert _UPDEtModelBuilder.resolve_precision("bf16", "flash") == "bf16"
+
+
+def test_updet_module_surgery_and_state_dict_portability() -> None:
+    """Verify SDPA Module Surgery preserves exact state_dict keys and untouched flash path."""
+    from updet import BallFlashAttention, PointCloudCrossAttention, PointCloudModel
+    from updet_sdpa import BallSDPAAttention, PointCloudCrossSDPAAttention
+
+    base_cfg: Dict[str, Any] = {
+        "spatial_dim": 2,
+        "in_channels": 0,
+        "out_channels": 2,
+        "surface_channels": 2,
+        "volume_channels": 2,
+        "cond_dim": 1,
+        "dim": [32, 64],
+        "num_layers": [2, 1],
+        "num_heads": [4, 4],
+        "ball_size": [32, 32],
+        "strides": [4],
+        "precision": "fp32",
+    }
+
+    raw_model = PointCloudModel(**base_cfg)
+    sdpa_wrapper = UPDEtModelWrapper(config={**base_cfg, "attention_backend": "sdpa"})
+    flash_wrapper = UPDEtModelWrapper(config={**base_cfg, "attention_backend": "flash"})
+
+    sdpa_model = sdpa_wrapper.get_torch_module()
+    flash_model = flash_wrapper.get_torch_module()
+
+    assert sdpa_wrapper.resolved_attention_backend == "sdpa"
+    assert flash_wrapper.resolved_attention_backend == "flash"
+
+    # All attention blocks on SDPA model must be replaced with SDPA subclasses
+    for level_blocks in (*sdpa_model.encoder_blocks, *sdpa_model.decoder_blocks):
+        for block in level_blocks:
+            assert isinstance(block.attention, BallSDPAAttention)
+    for level_blocks in (
+        *sdpa_model.query_encoder_blocks,
+        *sdpa_model.query_decoder_blocks,
+    ):
+        for block in level_blocks:
+            assert isinstance(block.attention, PointCloudCrossSDPAAttention)
+
+    # Flash backend must leave PointCloudModel completely untouched
+    for level_blocks in (*flash_model.encoder_blocks, *flash_model.decoder_blocks):
+        for block in level_blocks:
+            assert type(block.attention) is BallFlashAttention
+    for level_blocks in (
+        *flash_model.query_encoder_blocks,
+        *flash_model.query_decoder_blocks,
+    ):
+        for block in level_blocks:
+            assert type(block.attention) is PointCloudCrossAttention
+
+    # Bidirectional strict state_dict compatibility across raw, flash, and sdpa models
+    assert set(sdpa_model.state_dict().keys()) == set(raw_model.state_dict().keys())
+    assert set(flash_model.state_dict().keys()) == set(raw_model.state_dict().keys())
+    raw_model.load_state_dict(sdpa_model.state_dict(), strict=True)
+    sdpa_model.load_state_dict(raw_model.state_dict(), strict=True)
+
+    # Strict flash mode on CPU preserves original ImportError or ValueError
+    x_dummy = torch.randn(2, 32, 32)
+    pos_dummy = torch.randn(2, 32, 2)
+    with pytest.raises((ImportError, ValueError)):
+        flash_model.encoder_blocks[0][0].attention(x_dummy, pos_dummy, ball_size=32)
+
+
+def test_updet_sdpa_attention_numerical_parity() -> None:
+    """Verify BallSDPAAttention and PointCloudCrossSDPAAttention match naive attention."""
+    from updet_sdpa import BallSDPAAttention, PointCloudCrossSDPAAttention
+
+    torch.manual_seed(0)
+
+    # 1. Local ball self-attention parity
+    ball_attn = BallSDPAAttention(
+        dim=32, num_heads=4, ball_size=16, spatial_dim=2, dropout=0.0
+    ).eval()
+    x = torch.randn(2, 32, 32, requires_grad=True)
+    pos = torch.randn(2, 32, 2)
+    out_sdpa = ball_attn(x, pos)
+
+    # Explicit reference calculation
+    x_ref = x.detach().clone().requires_grad_(True)
+    qkv = rearrange(
+        ball_attn.qkv(ball_attn.norm(x_ref)),
+        "b (n s) (three h d) -> (b n) s three h d",
+        s=16,
+        three=3,
+        h=4,
+        d=8,
+    )
+    qkv = ball_attn._apply_rope(qkv, pos, 16)
+    q = rearrange(qkv[:, :, 0], "g s h d -> g h s d")
+    k = rearrange(qkv[:, :, 1], "g s h d -> g h s d")
+    v = rearrange(qkv[:, :, 2], "g s h d -> g h s d")
+    scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(8)
+    ref_attn = torch.matmul(F.softmax(scores, dim=-1), v)
+    ref_attn = rearrange(ref_attn, "(b n) h s d -> b (n s) (h d)", b=2)
+    out_ref = ball_attn.proj(ref_attn)
+
+    assert torch.allclose(out_sdpa, out_ref, atol=1e-5, rtol=1e-5)
+    out_sdpa.sum().backward()
+    out_ref.sum().backward()
+    assert x.grad is not None and x_ref.grad is not None
+    assert torch.allclose(x.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+
+    # 2. Point-cloud cross-attention parity
+    cross_attn = PointCloudCrossSDPAAttention(
+        dim_q=32, dim_kv=64, out_dim=32, num_heads=4, spatial_dim=2, dropout=0.0
+    ).eval()
+    qx = torch.randn(2, 24, 32, requires_grad=True)
+    sx = torch.randn(2, 16, 64, requires_grad=True)
+    qpos = torch.randn(2, 24, 2)
+    spos = torch.randn(2, 16, 2)
+    out_cross_sdpa = cross_attn(qx, sx, qpos, spos)
+
+    qx_ref = qx.detach().clone().requires_grad_(True)
+    sx_ref = sx.detach().clone().requires_grad_(True)
+    q_c, k_c, v_c = cross_attn._prepare_qkv(qx_ref, sx_ref, qpos, spos)
+    scores_c = torch.matmul(q_c, k_c.transpose(-2, -1)) / math.sqrt(8)
+    ref_c = torch.matmul(F.softmax(scores_c, dim=-1), v_c)
+    out_cross_ref = cross_attn.out_proj(rearrange(ref_c, "b h n d -> b n (h d)"))
+
+    assert torch.allclose(out_cross_sdpa, out_cross_ref, atol=1e-5, rtol=1e-5)
+    out_cross_sdpa.sum().backward()
+    out_cross_ref.sum().backward()
+    assert qx.grad is not None and qx_ref.grad is not None
+    assert sx.grad is not None and sx_ref.grad is not None
+    assert torch.allclose(qx.grad, qx_ref.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(sx.grad, sx_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("cond_dim", [0, 1])
+def test_updet_real_point_cloud_model_cpu_sdpa_forward_backward(
+    monkeypatch: pytest.MonkeyPatch,
+    cond_dim: int,
+) -> None:
+    """Execute real PointCloudModel + SDPA Module Surgery end-to-end on CPU."""
+    import updet as updet_module
+
+    monkeypatch.setattr(updet_module, "prepare_tree", _deterministic_prepare_tree)
+
+    dataset = DummyPlasticityDataset(num_samples=2, include_time=(cond_dim > 0))
+    loader = DieDatasetSurfVolBatchLoader(test_samples=dataset, batch_size=2)
+    batch = next(iter(loader.get_test_loader()))
+
+    with pytest.warns(UserWarning, match="Downgrading precision to 'fp32'"):
+        wrapper = UPDEtModelWrapper(
+            config={
+                "cond_dim": cond_dim,
+                "dim": [16, 32],
+                "num_layers": [2, 1],
+                "num_heads": [2, 4],
+                "ball_size": [32, 32],
+                "strides": [4],
+                "precision": "bf16",
+                "attention_backend": "auto",
+                "device": "cpu",
+            }
+        )
+
+    assert wrapper.resolved_attention_backend == "sdpa"
+    assert wrapper.precision == "fp32"
+
+    native_preds = wrapper.forward(batch)
+    reconstructed = loader.reconstruct_predictions(native_preds, batch)
+    assert reconstructed["displacements"].shape == (2, 101, 31, 2)
+
+    loss_engine = RelativeL2LossEngine()
+    loss, _ = loss_engine.compute(reconstructed, batch.targets, batch)
+    loss.backward()
+    assert torch.isfinite(loss)
+    grads = [
+        p.grad
+        for p in wrapper.get_torch_module().parameters()
+        if p.grad is not None
+    ]
+    assert len(grads) > 0
+
+
 @pytest.mark.skipif(
     not _real_updet_cuda_available(),
-    reason="Requires CUDA with bf16, balltree, and flash_attn installed.",
+    reason="Requires CUDA and balltree installed.",
 )
 @pytest.mark.parametrize("cond_dim", [0, 1])
 def test_updet_real_point_cloud_model_cuda_forward_backward(cond_dim: int) -> None:
@@ -509,7 +791,7 @@ def test_updet_real_point_cloud_model_cuda_forward_backward(cond_dim: int) -> No
 
 @pytest.mark.skipif(
     not _real_updet_cuda_available(),
-    reason="Requires CUDA with bf16, balltree, and flash_attn installed.",
+    reason="Requires CUDA and balltree installed.",
 )
 def test_updet_real_training_engine_cuda_smoke() -> None:
     """Run a 1-epoch TrainingEngine smoke test with real PointCloudModel on CUDA."""
