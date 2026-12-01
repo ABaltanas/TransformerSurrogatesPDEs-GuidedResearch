@@ -66,11 +66,7 @@ def main() -> None:
     batch_size = 64
     epochs = 30
 
-    if not torch.cuda.is_available():
-        raise RuntimeError(
-            "uPDEt-KNN requires a CUDA device with FlashAttention and bf16 support."
-        )
-    device = torch.device("cuda")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # 1. Load training statistics and raw train/val sample lists
     stats = json.loads((data_dir / "statistical_data.json").read_text(encoding="utf-8"))

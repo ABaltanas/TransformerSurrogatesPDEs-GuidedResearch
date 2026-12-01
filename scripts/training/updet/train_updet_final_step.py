@@ -13,6 +13,7 @@ src.training:
 
 import argparse
 from datetime import datetime, timezone
+import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -199,7 +200,20 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="fp32",
         choices=["fp32", "bf16", "fp16"],
-        help="Internal PointCloudModel precision mode (TrainingEngine AMP stays disabled).",
+        help=(
+            "Internal PointCloudModel precision mode (TrainingEngine AMP stays disabled). "
+            "Automatically downgraded from bf16 to fp32 on pre-Ampere GPUs or CPU."
+        ),
+    )
+    parser.add_argument(
+        "--attention_backend",
+        type=str,
+        default="auto",
+        choices=["auto", "flash", "sdpa"],
+        help=(
+            "Attention backend for uPDEt blocks ('auto' selects FlashAttention on "
+            "Ampere+ SM >= 8.0 with flash_attn, else PyTorch SDPA fallback)."
+        ),
     )
     parser.add_argument(
         "--no_rotate",
@@ -221,7 +235,7 @@ def parse_args() -> argparse.Namespace:
         "--device",
         type=str,
         default="cuda" if torch.cuda.is_available() else "cpu",
-        help="Target device (uPDEt FlashAttention requires CUDA).",
+        help="Target device ('cuda' for Ampere+ FlashAttn or pre-Ampere SDPA, or 'cpu').",
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility.")
 
@@ -234,6 +248,8 @@ def write_parametros_txt(
     summary: Optional[Dict[str, Any]] = None,
     kpis: Optional[Dict[str, Any]] = None,
     duration_s: Optional[float] = None,
+    effective_precision: Optional[str] = None,
+    resolved_attention_backend: Optional[str] = None,
 ) -> None:
     """Create or update a detailed parametros.txt audit file for a uPDEt run.
 
@@ -249,9 +265,22 @@ def write_parametros_txt(
         KPI metrics computed by TrainingTelemetryAnalyzer.
     duration_s : Optional[float], default=None
         Elapsed wall-clock training duration in seconds.
+    effective_precision : Optional[str], default=None
+        Effective precision resolved by UPDEtModelWrapper.
+    resolved_attention_backend : Optional[str], default=None
+        Concrete attention backend resolved by UPDEtModelWrapper (``'flash'``
+        or ``'sdpa'``).
     """
     file_path.parent.mkdir(parents=True, exist_ok=True)
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    precision_str = effective_precision if effective_precision is not None else args.precision
+    attention_mode = getattr(args, "attention_backend", "auto")
+    resolved_backend_str = (
+        resolved_attention_backend
+        if resolved_attention_backend is not None
+        else attention_mode
+    )
 
     lines = [
         "=" * 80,
@@ -293,7 +322,8 @@ def write_parametros_txt(
         f"  dropout:                      {args.dropout}",
         f"  mlp_ratio:                    {args.mlp_ratio}",
         f"  activation:                   {args.activation}",
-        f"  precision:                    {args.precision}",
+        f"  precision:                    {precision_str}",
+        f"  attention_backend:            {attention_mode} (resolved: {resolved_backend_str})",
         f"  use_checkpointing:            {args.use_checkpointing}",
     ]
 
@@ -330,11 +360,33 @@ def main() -> None:
         torch.cuda.manual_seed_all(args.seed)
 
     device = torch.device(args.device)
-    if device.type != "cuda":
+    if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError(
-            "uPDEt-KNN requires a CUDA device with FlashAttention and bf16 support "
+            "CUDA device was requested, but torch.cuda.is_available() is False "
             f"(received --device '{args.device}')."
         )
+    if importlib.util.find_spec("balltree") is None:
+        raise ImportError(
+            "uPDEt-KNN requires the compiled 'balltree' native extension. "
+            "Install it in the active environment before launching training."
+        )
+    if args.attention_backend == "flash":
+        has_ampere_bf16 = (
+            device.type == "cuda"
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability(device)[0] >= 8
+            and torch.cuda.is_bf16_supported()
+        )
+        if not has_ampere_bf16:
+            raise RuntimeError(
+                "attention_backend='flash' requires a CUDA GPU with native bf16 "
+                f"support (Ampere SM >= 8.0); received --device '{args.device}'."
+            )
+        if importlib.util.find_spec("flash_attn") is None:
+            raise ImportError(
+                "attention_backend='flash' requires 'flash_attn', which is not "
+                "installed in the active environment."
+            )
 
     print("=" * 80)
     print("UPDET-KNN SURROGATE MODEL TRAINING: 2D PLASTICITY FINAL STEP")
@@ -392,13 +444,19 @@ def main() -> None:
         "mlp_ratio": args.mlp_ratio,
         "unpool_knn_k": args.unpool_knn_k,
         "precision": args.precision,
+        "attention_backend": args.attention_backend,
+        "device": args.device,
         "use_checkpointing": args.use_checkpointing,
     }
 
     model_wrapper = UPDEtModelWrapper(config=updet_config)
     torch_module = model_wrapper.get_torch_module()
     total_params = sum(p.numel() for p in torch_module.parameters())
-    print(f"Initialized uPDEt-KNN Model: {total_params:,} parameters")
+    print(
+        f"Initialized uPDEt-KNN Model: {total_params:,} parameters "
+        f"(precision={model_wrapper.precision}, "
+        f"attention_backend={model_wrapper.resolved_attention_backend})"
+    )
 
     # 5. Build Training Components
     loss_engine = RelativeL2LossEngine()
@@ -420,7 +478,12 @@ def main() -> None:
     )
 
     args.models_dir.mkdir(parents=True, exist_ok=True)
-    write_parametros_txt(args.models_dir / "parametros.txt", args)
+    write_parametros_txt(
+        args.models_dir / "parametros.txt",
+        args,
+        effective_precision=model_wrapper.precision,
+        resolved_attention_backend=model_wrapper.resolved_attention_backend,
+    )
     checkpointer = TorchCheckpointHandler(checkpoint_dir=args.models_dir, keep_last_n=3)
 
     cli_logger = CliProgressMonitor(batch_size=args.batch_size)
@@ -495,6 +558,8 @@ def main() -> None:
         summary=summary,
         kpis=kpis,
         duration_s=training_duration_s,
+        effective_precision=model_wrapper.precision,
+        resolved_attention_backend=model_wrapper.resolved_attention_backend,
     )
     write_parametros_txt(
         file_path=analysis_output_dir / "parametros.txt",
@@ -502,6 +567,8 @@ def main() -> None:
         summary=summary,
         kpis=kpis,
         duration_s=training_duration_s,
+        effective_precision=model_wrapper.precision,
+        resolved_attention_backend=model_wrapper.resolved_attention_backend,
     )
     print(f"Parameters Audit Saved:   {analysis_output_dir / 'parametros.txt'}")
 

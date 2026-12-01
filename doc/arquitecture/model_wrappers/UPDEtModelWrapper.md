@@ -76,14 +76,23 @@ def __init__(
 | **`activation`** | `str` | `"gelu"` | Activation name (`gelu`, `relu`, `silu`, `leaky_relu`). |
 | **`mlp_ratio`** | `float` | `2.0` | Feed-forward hidden dimension multiplier. |
 | **`query_percentage`** | `float \| List[float]` | `1.0` | Fraction of support points attended to by query blocks. |
-| **`precision`** | `str` | `"fp32"` | Internal `PointCloudModel` autocast precision (`fp32`, `bf16`, `fp16`). |
+| **`precision`** | `str` | `"fp32"` | Internal `PointCloudModel` autocast precision (`fp32`, `bf16`, `fp16`). Automatically downgraded from `bf16` to `fp32` with a warning on pre-Ampere GPUs (SM < 8.0) or CPU. |
+| **`attention_backend`** | `str` | `"auto"` | Attention execution mode (`auto`, `flash`, `sdpa`). `auto` keeps untouched FlashAttention on Ampere+ (SM ≥ 8.0 with `flash_attn`) and injects SDPA subclasses from `external/updet/updet_sdpa.py` on pre-Ampere GPUs (e.g., GTX 1080 Ti SM 6.1) or CPU. |
+| **`device`** | `str \| torch.device \| None` | `None` | Optional target execution device hint for `_UPDEtModelBuilder` hardware capability resolution. |
 | **`use_checkpointing`** | `bool` | `False` | Enable PyTorch gradient checkpointing in transformer blocks. |
 
 ---
 
-## 3. Runtime & Precision Notes
+## 3. Runtime, Hardware Adaptation & Precision Notes
 
-- **CUDA + `bf16` requirement:** `external/updet/updet.py` requires compiled `balltree` and `flash_attn` extensions on a `bf16`-capable CUDA GPU (Ampere SM ≥ 80).
+- **Factory / Builder + Module Surgery (`_UPDEtModelBuilder` + `external/updet/updet_sdpa.py`):**
+  - `external/updet/updet.py` remains **100% unmodified**.
+  - Inside `UPDEtModelWrapper.__init__`, `_UPDEtModelBuilder` inspects the host environment (CUDA availability, Compute Capability SM ≥ 8.0, native `bf16`, and `flash_attn`):
+    - **Ampere+ GPUs (SM ≥ 8.0 with `flash_attn`):** Returns `PointCloudModel` completely untouched (`BallFlashAttention` + `PointCloudCrossAttention` with `bf16` FlashAttention).
+    - **Pre-Ampere GPUs (e.g., 4× GTX 1080 Ti Pascal SM 6.1) and CPU:** Applies post-construction Module Surgery on `PointCloudModel`'s public block lists (`encoder_blocks`, `decoder_blocks`, `query_encoder_blocks`, `query_decoder_blocks`), replacing `BallFlashAttention` with `BallSDPAAttention` and `PointCloudCrossAttention` with `PointCloudCrossSDPAAttention` (defined in [`external/updet/updet_sdpa.py`](../../../external/updet/updet_sdpa.py)) via `load_state_dict()`.
+  - **100% Checkpoint Portability:** Because child layer attribute names are preserved identically, checkpoints trained on pre-Ampere GPUs (`sdpa` / `fp32`) load with `strict=True` on Ampere+ workstations (`flash` / `bf16`) and vice-versa.
+- **`balltree` requirement:** Compiled `balltree` remains required for `prepare_tree` on all machines so spatial ball partitions stay identical across environments.
+- **Pascal GP102 (`sm_61`) `fp16` policy:** Consumer Pascal GPUs (e.g., GTX 1080 Ti) lack Tensor Cores and execute `fp16` at 1/64th of `fp32` throughput. Consequently, requesting `precision="bf16"` on pre-Ampere hardware downgrades automatically to **`fp32`** (never `fp16`), and requesting `fp16` on SM 6.1 emits a warning.
 - **`TrainingEngine` AMP setting:** Keep `TrainingEngine(..., use_amp=False)` and configure precision strictly through `UPDEtModelWrapper(config={"precision": "fp32" | "bf16"})` so PyTorch `fp16` `GradScaler` does not conflict with `PointCloudModel`'s internal `bf16` FlashAttention autocast.
 - **`params` dimensionality:** `PointCloudModel`'s `Modulator.forward()` unsqueezes `params` internally; `UPDEtModelWrapper` keeps `params` 2D `(B, cond_dim)` (and squeezes `(B, 1, cond_dim)` if supplied).
 

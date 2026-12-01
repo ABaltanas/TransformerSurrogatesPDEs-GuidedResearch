@@ -81,7 +81,8 @@ PARAMETRIC_CONFIG: Dict[str, Union[Any, List[Any], Tuple[Any, ...]]] = {
     "dropout": 0.0,                    # Dropout probability
     "mlp_ratio": 2.0,                  # FFN expansion multiplier
     "activation": "gelu",              # Non-linearity: "gelu", "relu", "silu", "leaky_relu"
-    "precision": "bf16",               # Internal model precision: "bf16", "fp32", "fp16"
+    "precision": "bf16",               # Internal model precision: "bf16", "fp32", "fp16" (auto-downgrades bf16->fp32 on pre-Ampere)
+    "attention_backend": "auto",       # Attention backend: "auto" (FlashAttn on Ampere+, SDPA on pre-Ampere/CPU), "flash", "sdpa"
     "pad_2d_to_3d": False,             # Append zero z-coord for 3D-only balltree builds
     "use_checkpointing": False,        # Gradient checkpointing inside PointCloudModel blocks
 
@@ -144,7 +145,7 @@ def parse_cli_arguments() -> argparse.Namespace:
         "--device",
         type=str,
         default=_detect_default_device(),
-        help="Hardware execution device (uPDEt FlashAttention requires 'cuda').",
+        help="Hardware execution device ('cuda' for Ampere+ FlashAttn or pre-Ampere SDPA, or 'cpu').",
     )
     parser.add_argument(
         "--dry_run",
@@ -519,6 +520,9 @@ def write_parametros_txt(
     lines.append(f"  mlp_ratio:                    {run_config.get('mlp_ratio')}")
     lines.append(f"  activation:                   {run_config.get('activation')}")
     lines.append(f"  precision:                    {run_config.get('precision')}")
+    lines.append(
+        f"  attention_backend:            {run_config.get('attention_backend', 'auto')}"
+    )
     lines.append(f"  use_checkpointing:            {run_config.get('use_checkpointing', False)}")
 
     # Optimization configuration
@@ -630,6 +634,7 @@ def build_train_command(
         "--mlp_ratio", str(run_config.get("mlp_ratio", 2.0)),
         "--activation", str(run_config.get("activation", "gelu")),
         "--precision", str(run_config.get("precision", "bf16")),
+        "--attention_backend", str(run_config.get("attention_backend", "auto")),
         "--device", str(run_config["device"]),
         "--seed", str(run_config.get("seed", 42)),
     ]

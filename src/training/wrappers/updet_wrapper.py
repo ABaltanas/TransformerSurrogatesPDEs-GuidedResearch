@@ -2,7 +2,8 @@
 
 from pathlib import Path
 import sys
-from typing import Any, ClassVar, Dict, List, Optional, Type, Union
+from typing import Any, ClassVar, Dict, List, Optional, Tuple, Type, Union
+import warnings
 
 import torch
 import torch.nn as nn
@@ -14,12 +15,118 @@ if _UPDET_DIR.exists() and str(_UPDET_DIR) not in sys.path:
     sys.path.insert(0, str(_UPDET_DIR))
 
 try:
-    from updet import PointCloudModel
+    import updet as _updet_module
+    from updet import (
+        BallFlashAttention,
+        PointCloudCrossAttention,
+        PointCloudModel,
+    )
 except ImportError:
-    PointCloudModel = None  # Fallback if external/updet is unavailable
+    _updet_module = None
+    BallFlashAttention = None  # Fallback if external/updet is unavailable
+    PointCloudCrossAttention = None
+    PointCloudModel = None
+
+try:
+    from updet_sdpa import (
+        BallSDPAAttention,
+        PointCloudCrossSDPAAttention,
+    )
+except ImportError:
+    BallSDPAAttention = None
+    PointCloudCrossSDPAAttention = None
 
 from src.training.contracts import SurfVolBatch
 from src.training.interfaces import ModelWrapper
+
+
+def _resolve_device_arg(
+    device: Optional[Union[str, torch.device]],
+) -> Optional[torch.device]:
+    """Normalize an optional device specifier into a ``torch.device`` or None.
+
+    Parameters
+    ----------
+    device : Optional[Union[str, torch.device]]
+        Target device string (e.g., ``'cuda'``, ``'cpu'``), ``torch.device``,
+        or ``None``.
+
+    Returns
+    -------
+    Optional[torch.device]
+        Parsed ``torch.device`` instance or ``None``.
+    """
+    if device is None:
+        return None
+    return device if isinstance(device, torch.device) else torch.device(device)
+
+
+def _cuda_ampere_bf16_available(
+    device: Optional[torch.device] = None,
+) -> bool:
+    """Return True when the target CUDA GPU supports native Ampere+ bf16 (SM >= 8.0).
+
+    Checking compute capability ``major >= 8`` avoids false positives from
+    PyTorch 2.3+ ``is_bf16_supported(including_emulation=True)`` on Pascal or
+    Turing hardware.
+
+    Parameters
+    ----------
+    device : Optional[torch.device], default=None
+        Optional target device. If CPU, returns False immediately.
+
+    Returns
+    -------
+    bool
+        True if CUDA is available, compute capability is SM >= 8.0, and
+        ``torch.cuda.is_bf16_supported()`` is True.
+    """
+    if device is not None and device.type == "cpu":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    major, _minor = torch.cuda.get_device_capability(device)
+    if major < 8:
+        return False
+    return bool(torch.cuda.is_bf16_supported())
+
+
+def _is_pascal_gp102(device: Optional[torch.device] = None) -> bool:
+    """Return True when the target CUDA device is a Pascal SM 6.1 GPU (e.g., GTX 1080 Ti).
+
+    Parameters
+    ----------
+    device : Optional[torch.device], default=None
+        Optional target device.
+
+    Returns
+    -------
+    bool
+        True if CUDA is available and compute capability is ``(6, 1)``.
+    """
+    if device is not None and device.type == "cpu":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability(device)
+    return (major, minor) == (6, 1)
+
+
+def _flash_attn_available() -> bool:
+    """Return True when ``flash_attn`` functions were imported by ``external/updet/updet.py``.
+
+    Returns
+    -------
+    bool
+        True if both ``flash_attn_func`` and ``flash_attn_qkvpacked_func`` are
+        available in ``updet``.
+    """
+    if _updet_module is None:
+        return False
+    return (
+        getattr(_updet_module, "flash_attn_func", None) is not None
+        and getattr(_updet_module, "flash_attn_qkvpacked_func", None) is not None
+    )
 
 
 def _normalize_level_param(
@@ -65,6 +172,264 @@ def _normalize_level_param(
     return values
 
 
+class _UPDEtModelBuilder:
+    """Internal Factory / Builder for constructing hardware-adapted uPDEt models.
+
+    Inspects the active host environment (CUDA availability, SM >= 8.0 native
+    ``bf16`` support, and ``flash_attn`` availability), resolves the attention
+    backend and effective precision, instantiates ``PointCloudModel``, and
+    applies post-construction Module Surgery to replace ``BallFlashAttention``
+    and ``PointCloudCrossAttention`` with ``BallSDPAAttention`` and
+    ``PointCloudCrossSDPAAttention`` only when SDPA fallback is selected.
+
+    On Ampere+ GPUs with ``flash_attn`` installed, the returned
+    ``PointCloudModel`` is left completely unmodified.
+    """
+
+    VALID_BACKENDS: ClassVar[Tuple[str, ...]] = ("auto", "flash", "sdpa")
+
+    @classmethod
+    def resolve_backend(
+        cls,
+        mode: str = "auto",
+        device: Optional[torch.device] = None,
+    ) -> str:
+        """Resolve the concrete attention backend (``'flash'`` or ``'sdpa'``).
+
+        Parameters
+        ----------
+        mode : str, default='auto'
+            Requested attention backend mode: ``'auto'``, ``'flash'``, or ``'sdpa'``.
+        device : Optional[torch.device], default=None
+            Optional target execution device.
+
+        Returns
+        -------
+        str
+            Concrete backend identifier: ``'flash'`` or ``'sdpa'``.
+
+        Raises
+        ------
+        ValueError
+            If ``mode`` is not one of ``{'auto', 'flash', 'sdpa'}``.
+        """
+        normalized = str(mode).strip().lower()
+        if normalized not in cls.VALID_BACKENDS:
+            raise ValueError(
+                f"Unsupported attention_backend '{mode}'. "
+                f"Expected one of {set(cls.VALID_BACKENDS)}."
+            )
+        if normalized in {"flash", "sdpa"}:
+            return normalized
+        if (
+            (device is None or device.type != "cpu")
+            and _flash_attn_available()
+            and _cuda_ampere_bf16_available(device)
+        ):
+            return "flash"
+        return "sdpa"
+
+    @staticmethod
+    def resolve_precision(
+        requested_precision: str,
+        resolved_backend: str,
+        device: Optional[torch.device] = None,
+    ) -> str:
+        """Resolve effective internal model precision for the target hardware.
+
+        Auto-downgrades ``'bf16'`` to ``'fp32'`` with a warning when native
+        Ampere+ ``bf16`` is unavailable, and warns if ``'fp16'`` is explicitly
+        requested on consumer Pascal GP102 (SM 6.1) where FP16 runs at 1/64th
+        of FP32 throughput.
+
+        Parameters
+        ----------
+        requested_precision : str
+            Validated precision string (``'fp32'``, ``'bf16'``, or ``'fp16'``).
+        resolved_backend : str
+            Concrete attention backend (``'flash'`` or ``'sdpa'``).
+        device : Optional[torch.device], default=None
+            Optional target execution device.
+
+        Returns
+        -------
+        str
+            Effective precision passed into ``PointCloudModel``.
+        """
+        if requested_precision == "bf16" and not _cuda_ampere_bf16_available(device):
+            warnings.warn(
+                "Requested precision='bf16' is unsupported on this device "
+                "(requires CUDA SM >= 8.0 with native bf16 support). "
+                f"Downgrading precision to 'fp32' with attention_backend='{resolved_backend}'.",
+                UserWarning,
+                stacklevel=3,
+            )
+            return "fp32"
+
+        if requested_precision == "fp16" and _is_pascal_gp102(device):
+            warnings.warn(
+                "Requested precision='fp16' on Pascal SM 6.1 (GP102, e.g. GTX 1080 Ti), "
+                "which lacks Tensor Cores and executes FP16 at 1/64th of FP32 throughput. "
+                "Consider using precision='fp32' instead.",
+                UserWarning,
+                stacklevel=3,
+            )
+
+        return requested_precision
+
+    @staticmethod
+    def _inject_sdpa_attention(model: nn.Module, spatial_dim: int) -> int:
+        """Replace FlashAttention submodules on ``model`` with SDPA subclasses in-place.
+
+        Iterates over ``PointCloudModel``'s public block lists
+        (``encoder_blocks``, ``decoder_blocks``, ``query_encoder_blocks``,
+        ``query_decoder_blocks``), instantiates ``BallSDPAAttention`` or
+        ``PointCloudCrossSDPAAttention``, copies weights via ``load_state_dict``
+        to guarantee exact ``state_dict`` key compatibility, and assigns the
+        replacement directly to ``block.attention``.
+
+        Parameters
+        ----------
+        model : nn.Module
+            Instantiated ``PointCloudModel`` (or compatible stub module).
+        spatial_dim : int
+            Effective coordinate dimensionality used by RoPE layers.
+
+        Returns
+        -------
+        int
+            Total number of attention submodules replaced.
+
+        Raises
+        ------
+        ImportError
+            If FlashAttention modules are present on ``model`` but
+            ``external/updet/updet_sdpa.py`` could not be imported.
+        """
+        replaced = 0
+
+        ball_collections = [
+            getattr(model, attr, None)
+            for attr in ("encoder_blocks", "decoder_blocks")
+        ]
+        for level_list in ball_collections:
+            if level_list is None:
+                continue
+            for level_blocks in level_list:
+                for block in level_blocks:
+                    old_attn = getattr(block, "attention", None)
+                    if (
+                        BallFlashAttention is not None
+                        and isinstance(old_attn, BallFlashAttention)
+                        and (
+                            BallSDPAAttention is None
+                            or not isinstance(old_attn, BallSDPAAttention)
+                        )
+                    ):
+                        if BallSDPAAttention is None:
+                            raise ImportError(
+                                "Failed to import BallSDPAAttention from "
+                                "external/updet/updet_sdpa.py."
+                            )
+                        new_attn = BallSDPAAttention(
+                            dim=old_attn.dim,
+                            num_heads=old_attn.num_heads,
+                            ball_size=old_attn.ball_size,
+                            spatial_dim=spatial_dim,
+                            dropout=old_attn.dropout.p,
+                        )
+                        new_attn.load_state_dict(old_attn.state_dict())
+                        new_attn.train(old_attn.training)
+                        block.attention = new_attn
+                        replaced += 1
+
+        query_collections = [
+            getattr(model, attr, None)
+            for attr in ("query_encoder_blocks", "query_decoder_blocks")
+        ]
+        for level_list in query_collections:
+            if level_list is None:
+                continue
+            for level_blocks in level_list:
+                for block in level_blocks:
+                    old_attn = getattr(block, "attention", None)
+                    if (
+                        PointCloudCrossAttention is not None
+                        and isinstance(old_attn, PointCloudCrossAttention)
+                        and (
+                            PointCloudCrossSDPAAttention is None
+                            or not isinstance(old_attn, PointCloudCrossSDPAAttention)
+                        )
+                    ):
+                        if PointCloudCrossSDPAAttention is None:
+                            raise ImportError(
+                                "Failed to import PointCloudCrossSDPAAttention from "
+                                "external/updet/updet_sdpa.py."
+                            )
+                        new_attn = PointCloudCrossSDPAAttention(
+                            dim_q=int(old_attn.norm_q.normalized_shape[0]),
+                            dim_kv=int(old_attn.norm_kv.normalized_shape[0]),
+                            out_dim=old_attn.out_dim,
+                            num_heads=old_attn.num_heads,
+                            spatial_dim=spatial_dim,
+                            dropout=old_attn.dropout.p,
+                        )
+                        new_attn.load_state_dict(old_attn.state_dict())
+                        new_attn.train(old_attn.training)
+                        block.attention = new_attn
+                        replaced += 1
+
+        return replaced
+
+    @classmethod
+    def build(
+        cls,
+        model_cls: Type[nn.Module],
+        model_kwargs: Dict[str, Any],
+        attention_backend_mode: str = "auto",
+        device: Optional[torch.device] = None,
+    ) -> Tuple[nn.Module, str, str]:
+        """Construct and optionally adapt a uPDEt ``PointCloudModel`` instance.
+
+        Parameters
+        ----------
+        model_cls : Type[nn.Module]
+            Model class to instantiate (``PointCloudModel`` or test stub).
+        model_kwargs : Dict[str, Any]
+            Validated keyword arguments for ``model_cls``.
+        attention_backend_mode : str, default='auto'
+            Requested attention backend mode (``'auto'``, ``'flash'``, or ``'sdpa'``).
+        device : Optional[torch.device], default=None
+            Optional target execution device for hardware capability checks.
+
+        Returns
+        -------
+        Tuple[nn.Module, str, str]
+            ``(model, resolved_backend, effective_precision)``.
+        """
+        resolved_backend = cls.resolve_backend(
+            mode=attention_backend_mode,
+            device=device,
+        )
+        effective_precision = cls.resolve_precision(
+            requested_precision=str(model_kwargs["precision"]),
+            resolved_backend=resolved_backend,
+            device=device,
+        )
+
+        resolved_kwargs = dict(model_kwargs)
+        resolved_kwargs["precision"] = effective_precision
+        model = model_cls(**resolved_kwargs)
+
+        if resolved_backend == "sdpa":
+            cls._inject_sdpa_attention(
+                model=model,
+                spatial_dim=int(resolved_kwargs["spatial_dim"]),
+            )
+
+        return model, resolved_backend, effective_precision
+
+
 class UPDEtModelWrapper(ModelWrapper):
     """Dataset-agnostic wrapper encapsulating uPDEt-KNN (PointCloudModel).
 
@@ -74,6 +439,13 @@ class UPDEtModelWrapper(ModelWrapper):
     Canonical physical field reconstruction is owned by the paired
     ``BatchLoader``.
 
+    Model construction is delegated to ``_UPDEtModelBuilder`` (Factory/Builder
+    + post-construction Module Surgery): on Ampere+ GPUs with ``flash_attn``,
+    ``PointCloudModel`` runs untouched; on pre-Ampere GPUs (e.g., GTX 1080 Ti
+    SM 6.1) or CPU, ``BallFlashAttention`` and ``PointCloudCrossAttention`` are
+    replaced with SDPA subclasses from ``external/updet/updet_sdpa.py`` while
+    preserving exact ``state_dict`` checkpoint portability.
+
     Parameters
     ----------
     config : Optional[Dict[str, Any]], default=None
@@ -81,6 +453,8 @@ class UPDEtModelWrapper(ModelWrapper):
         Defaults target the 2D elastoplastic forging benchmark
         (``spatial_dim=2``, ``dim=[64, 128]``, ``num_layers=[2, 2]``,
         ``num_heads=[4, 8]``, ``ball_size=[32, 32]``, ``strides=[4]``).
+        Supports optional ``attention_backend`` (``'auto'``, ``'flash'``, or
+        ``'sdpa'``) and optional ``device`` hint for hardware capability checks.
     model_cls : Optional[Type[nn.Module]], default=None
         Optional model class override for dependency injection in CPU unit
         tests. Defaults to ``PointCloudModel`` imported from
@@ -92,7 +466,7 @@ class UPDEtModelWrapper(ModelWrapper):
         If ``PointCloudModel`` cannot be imported and ``model_cls`` is None.
     ValueError
         If the configuration violates query-mode, RoPE divisibility, stride,
-        coordinate-padding, or precision constraints.
+        coordinate-padding, precision, or attention_backend constraints.
     """
 
     EXPECTED_BATCH_TYPE: ClassVar[type] = SurfVolBatch
@@ -231,12 +605,17 @@ class UPDEtModelWrapper(ModelWrapper):
         self.mlp_ratio: float = float(cfg.get("mlp_ratio", 2.0))
         self.rotate: bool = bool(cfg.get("rotate", True))
         self.use_checkpointing: bool = bool(cfg.get("use_checkpointing", False))
-        self.precision: str = str(cfg.get("precision", "fp32"))
-        if self.precision not in {"fp32", "bf16", "fp16"}:
+        self.requested_precision: str = str(cfg.get("precision", "fp32"))
+        if self.requested_precision not in {"fp32", "bf16", "fp16"}:
             raise ValueError(
-                f"Unsupported precision '{self.precision}'. "
+                f"Unsupported precision '{self.requested_precision}'. "
                 "Expected one of {'fp32', 'bf16', 'fp16'}."
             )
+
+        self.attention_backend_mode: str = str(
+            cfg.get("attention_backend", "auto")
+        ).strip().lower()
+        target_device = _resolve_device_arg(cfg.get("device", None))
 
         raw_query_pct = cfg.get("query_percentage", 1.0)
         if isinstance(raw_query_pct, (list, tuple)):
@@ -253,26 +632,37 @@ class UPDEtModelWrapper(ModelWrapper):
                 f"unpool_knn_k must be > 0, got {self.unpool_knn_k}."
             )
 
-        self._model: nn.Module = resolved_cls(
-            in_channels=self.in_channels,
-            out_channels=self.out_channels,
-            dim=self.dim,
-            cond_dim=self.cond_dim,
-            num_layers=self.num_layers,
-            num_heads=self.num_heads,
-            spatial_dim=self.effective_spatial_dim,
-            dropout=self.dropout,
-            activation=self.activation,
-            mlp_ratio=self.mlp_ratio,
-            ball_size=self.ball_size,
-            strides=self.strides,
-            rotate=self.rotate,
-            use_checkpointing=self.use_checkpointing,
-            precision=self.precision,
-            surface_channels=self.surface_channels,
-            volume_channels=self.volume_channels,
-            query_percentage=self.query_percentage,
-            unpool_knn_k=self.unpool_knn_k,
+        model_kwargs: Dict[str, Any] = {
+            "in_channels": self.in_channels,
+            "out_channels": self.out_channels,
+            "dim": self.dim,
+            "cond_dim": self.cond_dim,
+            "num_layers": self.num_layers,
+            "num_heads": self.num_heads,
+            "spatial_dim": self.effective_spatial_dim,
+            "dropout": self.dropout,
+            "activation": self.activation,
+            "mlp_ratio": self.mlp_ratio,
+            "ball_size": self.ball_size,
+            "strides": self.strides,
+            "rotate": self.rotate,
+            "use_checkpointing": self.use_checkpointing,
+            "precision": self.requested_precision,
+            "surface_channels": self.surface_channels,
+            "volume_channels": self.volume_channels,
+            "query_percentage": self.query_percentage,
+            "unpool_knn_k": self.unpool_knn_k,
+        }
+
+        (
+            self._model,
+            self.resolved_attention_backend,
+            self.precision,
+        ) = _UPDEtModelBuilder.build(
+            model_cls=resolved_cls,
+            model_kwargs=model_kwargs,
+            attention_backend_mode=self.attention_backend_mode,
+            device=target_device,
         )
 
     def _prepare_coords(self, coords: torch.Tensor) -> torch.Tensor:
