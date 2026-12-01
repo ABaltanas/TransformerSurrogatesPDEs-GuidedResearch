@@ -562,6 +562,16 @@ def parse_args() -> argparse.Namespace:
         help="uPDEt internal precision mode.",
     )
     parser.add_argument(
+        "--updet_attention_backend",
+        type=str,
+        default="auto",
+        choices=["auto", "flash", "sdpa"],
+        help=(
+            "uPDEt attention backend ('auto' selects FlashAttention on Ampere+ "
+            "SM >= 8.0 with flash_attn, else PyTorch SDPA fallback)."
+        ),
+    )
+    parser.add_argument(
         "--updet_dropout",
         type=float,
         default=0.0,
@@ -639,6 +649,8 @@ def build_model_wrapper(
             "mlp_ratio": args.updet_mlp_ratio,
             "unpool_knn_k": args.updet_unpool_knn_k,
             "precision": args.updet_precision,
+            "attention_backend": getattr(args, "updet_attention_backend", "auto"),
+            "device": getattr(args, "device", None),
         }
         return UPDEtModelWrapper(config=updet_config)
 
