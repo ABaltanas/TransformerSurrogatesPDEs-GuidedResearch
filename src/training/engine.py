@@ -136,6 +136,8 @@ class TrainingEngine:
             self.optimizer.to(device)
 
         early_stopped = False
+        stopped_epoch: Optional[int] = None
+        stop_reason: Optional[str] = None
         for epoch in range(start_epoch, epochs + 1):
             self.logger.start_epoch(epoch, epochs, len(train_loader))
 
@@ -150,8 +152,10 @@ class TrainingEngine:
                 current_lr = self.optimizer.epoch_step(
                     val_metrics.get("loss_total", None)
                 )
-            except StopIteration:
+            except StopIteration as stop_exc:
                 current_lr = self.optimizer.get_learning_rate()
+                stop_reason = str(stop_exc)
+                stopped_epoch = epoch
                 self.logger.end_epoch(
                     epoch,
                     epochs,
@@ -159,6 +163,11 @@ class TrainingEngine:
                     val_metrics,
                     current_lr,
                 )
+                val_loss = val_metrics.get("loss_total", float("inf"))
+                is_best = val_loss < best_val_loss
+                if is_best:
+                    best_val_loss = val_loss
+
                 save_states: Dict[str, Any] = {}
                 if hasattr(self.optimizer, "get_state_dict"):
                     save_states = self.optimizer.get_state_dict()
@@ -166,9 +175,12 @@ class TrainingEngine:
                     epoch=epoch,
                     model=model,
                     metrics=val_metrics,
-                    is_best=False,
+                    is_best=is_best,
+                    early_stopped=True,
+                    stop_reason=stop_reason,
                     **save_states,
                 )
+                print(f"\n[KillSwitch] {stop_reason}")
                 early_stopped = True
                 break
 
@@ -206,6 +218,8 @@ class TrainingEngine:
         }
         if early_stopped:
             summary["early_stopped"] = True
+            summary["stopped_epoch"] = stopped_epoch
+            summary["stop_reason"] = stop_reason
         return summary
 
     def _train_epoch(

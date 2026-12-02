@@ -28,9 +28,11 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.training import (
     CliProgressMonitor,
     CompositeTelemetryLogger,
+    ConvergenceRateKillSwitch,
     DieDatasetSurfVolBatchLoader,
     EarlyStoppingKillSwitch,
     JsonMetricsLogger,
+    KillSwitch,
     OptimizerController,
     OptimizerFactory,
     RelativeL2LossEngine,
@@ -116,7 +118,49 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=1e-4, help="Initial learning rate.")
     parser.add_argument("--weight_decay", type=float, default=1e-4, help="AdamW / Lion weight decay.")
     parser.add_argument("--scheduler", type=str, default="cosine", choices=["cosine", "plateau", "warmup_cosine", "none"], help="LR scheduler.")
-    parser.add_argument("--early-stopping-patience", type=int, default=None, dest="early_stopping_patience", help="Optional patience (epochs) for EarlyStoppingKillSwitch.")
+    stopping_group = parser.add_mutually_exclusive_group()
+    stopping_group.add_argument(
+        "--early-stopping-patience",
+        type=int,
+        default=None,
+        dest="early_stopping_patience",
+        help="Optional patience (epochs) for EarlyStoppingKillSwitch (mutually exclusive with --convergence-window).",
+    )
+    stopping_group.add_argument(
+        "--convergence-window",
+        type=int,
+        default=None,
+        dest="convergence_window",
+        help="Optional rolling window W (epochs) enabling ConvergenceRateKillSwitch (mutually exclusive with --early-stopping-patience).",
+    )
+    parser.add_argument(
+        "--early-stopping-min-delta",
+        type=float,
+        default=1e-4,
+        dest="early_stopping_min_delta",
+        help="Minimum validation improvement for EarlyStoppingKillSwitch (default: 1e-4).",
+    )
+    parser.add_argument(
+        "--convergence-min-rate",
+        type=float,
+        default=0.002,
+        dest="convergence_min_rate",
+        help="Minimum fractional log-loss decay rate per epoch for ConvergenceRateKillSwitch (default: 0.002 = 0.2%%/epoch).",
+    )
+    parser.add_argument(
+        "--convergence-patience",
+        type=int,
+        default=3,
+        dest="convergence_patience",
+        help="Consecutive epochs below convergence-min-rate before stopping (default: 3).",
+    )
+    parser.add_argument(
+        "--stopping-min-epochs",
+        type=int,
+        default=0,
+        dest="stopping_min_epochs",
+        help="Minimum completed epochs before any stopping KillSwitch can trigger (warmup protection, default: 0).",
+    )
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Gradient clipping norm threshold.")
     # SMART Architecture hyperparameters
     parser.add_argument("--latent_dim", type=int, default=128, help="Latent feature dimension.")
@@ -177,6 +221,11 @@ def write_parametros_txt(
     lines.append(f"  weight_decay:                 {args.weight_decay}")
     lines.append(f"  scheduler:                    {args.scheduler}")
     lines.append(f"  early_stopping_patience:      {args.early_stopping_patience}")
+    lines.append(f"  early_stopping_min_delta:     {getattr(args, 'early_stopping_min_delta', 1e-4)}")
+    lines.append(f"  convergence_window:           {getattr(args, 'convergence_window', None)}")
+    lines.append(f"  convergence_min_rate:         {getattr(args, 'convergence_min_rate', 0.002)}")
+    lines.append(f"  convergence_patience:         {getattr(args, 'convergence_patience', 3)}")
+    lines.append(f"  stopping_min_epochs:          {getattr(args, 'stopping_min_epochs', 0)}")
     lines.append(f"  max_grad_norm:                {args.max_grad_norm}")
     lines.append(f"  device:                       {args.device}")
     lines.append(f"  seed:                         {args.seed}")
@@ -210,6 +259,12 @@ def write_parametros_txt(
             lines.append(f"  Elapsed Wall-Clock Time:      {duration_s:.1f} s")
         if summary and "best_checkpoint" in summary:
             lines.append(f"  Best Checkpoint Path:         {summary['best_checkpoint']}")
+        if summary and summary.get("early_stopped"):
+            lines.append(f"  early_stopped:                True")
+            if summary.get("stopped_epoch") is not None:
+                lines.append(f"  stopped_epoch:                {summary['stopped_epoch']}")
+            if summary.get("stop_reason"):
+                lines.append(f"  stop_reason:                  {summary['stop_reason']}")
 
     lines.append("=" * 80 + "\n")
 
@@ -290,11 +345,20 @@ def main() -> None:
     loss_engine = RelativeL2LossEngine()
 
     scheduler_type = None if args.scheduler == "none" else args.scheduler
-    kill_switch = (
-        EarlyStoppingKillSwitch(patience=args.early_stopping_patience)
-        if args.early_stopping_patience is not None
-        else None
-    )
+    kill_switch: Optional[KillSwitch] = None
+    if args.early_stopping_patience is not None:
+        kill_switch = EarlyStoppingKillSwitch(
+            patience=args.early_stopping_patience,
+            min_delta=args.early_stopping_min_delta,
+            min_epochs=args.stopping_min_epochs,
+        )
+    elif args.convergence_window is not None:
+        kill_switch = ConvergenceRateKillSwitch(
+            window_size=args.convergence_window,
+            min_rate=args.convergence_min_rate,
+            patience=args.convergence_patience,
+            min_epochs=args.stopping_min_epochs,
+        )
 
     optimizer = OptimizerFactory.create(
         optimizer_type=args.optimizer,

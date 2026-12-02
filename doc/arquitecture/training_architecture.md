@@ -92,6 +92,7 @@ classDiagram
     SequentialLR o-- "1..*" LRScheduler : "10% Warmup + 90% Cosine"
     KillSwitch <|-- NaNOrDivergenceKillSwitch
     KillSwitch <|-- EarlyStoppingKillSwitch
+    KillSwitch <|-- ConvergenceRateKillSwitch
     KillSwitch <|-- CompositeKillSwitch
 
     %% ModelWrapper Implementations
@@ -171,6 +172,8 @@ classDiagram
         <<Strategy Interface>>
         +check_step(loss_val: float, grad_norm: float) bool
         +check_epoch(metric_val: Optional~float~) bool
+        +state_dict() Dict~str, Any~
+        +load_state_dict(state: Dict~str, Any~) void
     }
 
     class NaNOrDivergenceKillSwitch {
@@ -184,14 +187,31 @@ classDiagram
         -int patience
         -float min_delta
         -str mode
+        -int min_epochs
         +check_step(loss_val: float, grad_norm: float) bool
         +check_epoch(metric_val: Optional~float~) bool
+        +state_dict() Dict~str, Any~
+        +load_state_dict(state: Dict~str, Any~) void
+    }
+
+    class ConvergenceRateKillSwitch {
+        -int window_size
+        -float min_rate
+        -int patience
+        -int min_epochs
+        -float eps
+        +check_step(loss_val: float, grad_norm: float) bool
+        +check_epoch(metric_val: Optional~float~) bool
+        +state_dict() Dict~str, Any~
+        +load_state_dict(state: Dict~str, Any~) void
     }
 
     class CompositeKillSwitch {
         -List~KillSwitch~ kill_switches
         +check_step(loss_val: float, grad_norm: float) bool
         +check_epoch(metric_val: Optional~float~) bool
+        +state_dict() Dict~str, Any~
+        +load_state_dict(state: Dict~str, Any~) void
     }
 
     class SurfVolBatch {
@@ -364,6 +384,7 @@ LRScheduler <|-- SequentialLR
 SequentialLR o-- "1..*" LRScheduler : "10% Warmup + 90% Cosine"
 KillSwitch <|-- NaNOrDivergenceKillSwitch
 KillSwitch <|-- EarlyStoppingKillSwitch
+KillSwitch <|-- ConvergenceRateKillSwitch
 KillSwitch <|-- CompositeKillSwitch
 
 class Optimizer {
@@ -403,6 +424,8 @@ class KillSwitch {
     <<Strategy Interface>>
     +check_step(loss_val: float, grad_norm: float) bool
     +check_epoch(metric_val: Optional~float~) bool
+    +state_dict() Dict~str, Any~
+    +load_state_dict(state: Dict~str, Any~) void
 }
 ```
 
@@ -423,8 +446,9 @@ class KillSwitch {
 
 4. **Strategy Pattern for Health & Safety (`KillSwitch`):**
    - **`NaNOrDivergenceKillSwitch`:** Step guard inspecting batch loss and gradient norms. Detects `NaN`, `Inf`, or numerical explosion exceeding `max_loss` (default $10^6$) and raises `RuntimeError` to abort training immediately before model weights corrupt.
-   - **`EarlyStoppingKillSwitch`:** Epoch guard monitoring validation metric improvements across a `patience` window (default 10 epochs with `min_delta=1e-4`). When validation plateaus, it raises `StopIteration`, allowing `TrainingEngine` to cleanly terminate the epoch loop, save the final state, and export summary telemetry.
-   - **`CompositeKillSwitch`:** Aggregates multiple guards (e.g. divergence check + early stopping) executed sequentially.
+   - **`EarlyStoppingKillSwitch`:** Epoch guard monitoring validation metric improvements across a `patience` window (default 10 epochs with configurable `min_delta=1e-4` and `min_epochs=0` warmup protection). When validation plateaus, it raises `StopIteration`, allowing `TrainingEngine` to cleanly terminate the epoch loop, save the final state (preserving `best_model.pt` if the final epoch improved), and export summary telemetry.
+   - **`ConvergenceRateKillSwitch`:** Scale-invariant epoch guard fitting an OLS line to $\ln(\text{val\_loss})$ over a rolling window of `window_size` epochs (default `W=12`). Triggers `StopIteration` when the fractional decay rate per epoch remains below `min_rate` (default `0.002` = `0.2%/epoch`) for `patience` consecutive epochs after `min_epochs`. Persists its rolling window inside checkpoints (`--resume`) via `state_dict()` / `load_state_dict()`. Mutually exclusive with `EarlyStoppingKillSwitch` at CLI and parametric-study entry points.
+   - **`CompositeKillSwitch`:** Aggregates multiple guards (e.g. divergence check + early stopping) executed sequentially, delegating `state_dict()` / `load_state_dict()`.
    - **Optionality Guarantee:** If `kill_switch=None`, health checks are skipped and multi-epoch execution proceeds uninhibited.
 
 #### Component Optionality Matrix
@@ -437,8 +461,9 @@ class KillSwitch {
 | | `"warmup_cosine"` | `SequentialLR` | 10% linear warmup from $0.1 \times \text{lr}$ to $\text{lr}$, followed by 90% cosine annealing. |
 | **KillSwitch** | `None` | `None` | Uninhibited training; no health checks performed. |
 | | `NaNOrDivergenceKillSwitch` | `NaNOrDivergenceKillSwitch` | Raises `RuntimeError` immediately if loss is NaN/Inf or $> 10^6$. |
-| | `EarlyStoppingKillSwitch` | `EarlyStoppingKillSwitch` | Raises `StopIteration` after patience exhausted; triggers clean shutdown. |
-| | `CompositeKillSwitch` | `CompositeKillSwitch` | Combines NaN/divergence protection with early stopping. |
+| | `EarlyStoppingKillSwitch` | `EarlyStoppingKillSwitch` | Raises `StopIteration` after patience exhausted (supports `min_delta`, `min_epochs`, checkpoint resume). |
+| | `ConvergenceRateKillSwitch` | `ConvergenceRateKillSwitch` | Raises `StopIteration` when rolling log-loss decay rate stays below `min_rate` for `patience` epochs (supports `min_epochs`, checkpoint resume). |
+| | `CompositeKillSwitch` | `CompositeKillSwitch` | Combines NaN/divergence protection with an epoch-level stopping guard. |
 
 #### Usage Examples
 
@@ -792,7 +817,7 @@ The classes and strategies specified in this architecture are organized in the c
 | **Batch Preparation** | `SMARTBatchLoader`, `StandardBatchLoader` | [`src/training/batch_loaders.py`](file:///home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/src/training/batch_loaders.py) |
 | **Model Wrappers** | [`SMARTModelWrapper`](file:///home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/doc/arquitecture/model_wrappers/smart_model_wrapper.md), `UPDEtModelWrapper`, `BaselineFNOWrapper` | [`src/training/wrappers/smart_wrapper.py`](file:///home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/src/training/wrappers/smart_wrapper.py) |
 | **Loss Formulations** | `RelativeL2LossEngine`, `MSELossEngine`, `CompositePhysicsLossEngine` | [`src/training/losses.py`](file:///home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/src/training/losses.py) |
-| **Optimization & Safety** | `OptimizerController`, `OptimizerFactory`, `StandardOptimizer`, `Lion`, `NaNOrDivergenceKillSwitch`, `EarlyStoppingKillSwitch`, `CompositeKillSwitch` | [`src/training/optimizers.py`](file:///home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/src/training/optimizers.py) |
+| **Optimization & Safety** | `OptimizerController`, `OptimizerFactory`, `StandardOptimizer`, `Lion`, `NaNOrDivergenceKillSwitch`, `EarlyStoppingKillSwitch`, `ConvergenceRateKillSwitch`, `CompositeKillSwitch` | [`src/training/optimizers.py`](file:///home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/src/training/optimizers.py) |
 | **Persistence** | `TorchCheckpointHandler` | [`src/training/checkpoints.py`](file:///home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/src/training/checkpoints.py) |
 | **Telemetry & CLI** | `CliProgressMonitor`, `CompositeTelemetryLogger`, `WandbLogger` | [`src/training/loggers.py`](file:///home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/src/training/loggers.py) |
 | **Orchestration** | `TrainingEngine` | [`src/training/engine.py`](file:///home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/src/training/engine.py) |

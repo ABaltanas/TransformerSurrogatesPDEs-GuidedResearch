@@ -322,6 +322,14 @@ class KillSwitch(ABC):
         """
         pass
 
+    def state_dict(self) -> Dict[str, Any]:
+        """Return serializable internal state for checkpoint persistence."""
+        return {}
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        """Restore internal state from a checkpoint payload."""
+        del state
+
 
 class Optimizer(ABC):
     """Abstract interface (Bridge Abstraction) managing parameter updates and schedules."""

@@ -26,6 +26,7 @@ from src.training.losses import (
 )
 from src.training.optimizers import (
     CompositeKillSwitch,
+    ConvergenceRateKillSwitch,
     EarlyStoppingKillSwitch,
     Lion,
     NaNOrDivergenceKillSwitch,
@@ -1086,6 +1087,205 @@ def test_fine_tuning_scheduler_and_audit():
         assert abs(opt.get_learning_rate() - 1e-7) < 1e-8
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def test_convergence_rate_kill_switch_log_slope_trigger() -> None:
+    """Verify ConvergenceRateKillSwitch ignores steep decay and triggers on plateau."""
+    # Steep exponential decay (~5%/epoch) must never trigger for min_rate=0.005
+    ks_decay = ConvergenceRateKillSwitch(window_size=6, min_rate=0.005, patience=3)
+    for ep in range(1, 25):
+        val = 1.0 * (0.95 ** ep)
+        ks_decay.check_epoch(val)
+    assert ks_decay.last_decay_rate is not None
+    assert ks_decay.last_decay_rate == pytest.approx(-np.log(0.95), rel=1e-5)
+    assert ks_decay.below_threshold_count == 0
+
+    # Flat curve must trigger exactly on epoch window_size + patience - 1
+    ks_flat = ConvergenceRateKillSwitch(window_size=5, min_rate=0.002, patience=3)
+    for _ in range(6):  # epochs 1..6 (hits 1 & 2 on epochs 5 & 6)
+        ks_flat.check_epoch(0.05)
+    assert ks_flat.below_threshold_count == 2
+    with pytest.raises(StopIteration, match="Convergence rate stopping triggered by KillSwitch"):
+        ks_flat.check_epoch(0.05)
+
+
+def test_convergence_rate_kill_switch_min_epochs_warmup_guard() -> None:
+    """Verify min_epochs protects warmup while still recording rolling history."""
+    ks = ConvergenceRateKillSwitch(window_size=4, min_rate=0.01, patience=2, min_epochs=7)
+    # Flat during epochs 1..6: history fills, but warmup suppresses triggering
+    for _ in range(6):
+        ks.check_epoch(0.10)
+    assert len(ks.history) == 4
+    assert ks.below_threshold_count == 0
+
+    # Epoch 7 (epochs_seen == min_epochs): first stall count
+    ks.check_epoch(0.10)
+    assert ks.below_threshold_count == 1
+
+    # Epoch 8: patience=2 reached -> triggers
+    with pytest.raises(StopIteration, match="Convergence rate stopping triggered"):
+        ks.check_epoch(0.10)
+
+
+def test_convergence_rate_kill_switch_validation_and_edge_cases() -> None:
+    """Verify constructor validation, None/NaN/Inf resilience, and near-zero clamping."""
+    with pytest.raises(ValueError, match="window_size"):
+        ConvergenceRateKillSwitch(window_size=1)
+    with pytest.raises(ValueError, match="min_rate"):
+        ConvergenceRateKillSwitch(min_rate=-0.01)
+    with pytest.raises(ValueError, match="patience"):
+        ConvergenceRateKillSwitch(patience=0)
+    with pytest.raises(ValueError, match="min_epochs"):
+        ConvergenceRateKillSwitch(min_epochs=-1)
+    with pytest.raises(ValueError, match="eps"):
+        ConvergenceRateKillSwitch(eps=0.0)
+
+    ks = ConvergenceRateKillSwitch(window_size=4, min_rate=0.002, patience=1)
+    assert ks.check_step(1.0, 0.5) is False
+    assert ks.check_epoch(None) is False
+    assert ks.check_epoch(float("nan")) is False
+    assert ks.check_epoch(float("inf")) is False
+    assert ks.epochs_seen == 0
+
+    # Zero losses clamp cleanly via eps without math domain error
+    for _ in range(3):
+        ks.check_epoch(0.0)
+    with pytest.raises(StopIteration):
+        ks.check_epoch(0.0)
+
+
+def test_convergence_rate_kill_switch_state_dict_resume() -> None:
+    """Verify KillSwitch rolling window persists through OptimizerController checkpoints."""
+    temp_dir = Path(tempfile.mkdtemp(prefix="test_ks_resume_"))
+    try:
+        model = nn.Linear(2, 2)
+        ks1 = ConvergenceRateKillSwitch(window_size=5, min_rate=0.002, patience=3)
+        opt1 = OptimizerFactory.create_adamw(
+            model_parameters=model.parameters(),
+            lr=1e-3,
+            kill_switch=ks1,
+        )
+        ckpt_handler = TorchCheckpointHandler(checkpoint_dir=temp_dir, keep_last_n=2)
+
+        # Feed 6 flat epochs (epochs 5 & 6 increment below_threshold_count to 2)
+        for ep in range(1, 7):
+            opt1.epoch_step(0.05)
+        ckpt_path = ckpt_handler.save(
+            epoch=6,
+            model=model,
+            metrics={"loss_total": 0.05},
+            is_best=True,
+            **opt1.get_state_dict(),
+        )
+
+        # Resume into fresh controller + ConvergenceRateKillSwitch
+        model2 = nn.Linear(2, 2)
+        ks2 = ConvergenceRateKillSwitch(window_size=5, min_rate=0.002, patience=3)
+        opt2 = OptimizerFactory.create_adamw(
+            model_parameters=model2.parameters(),
+            lr=1e-3,
+            kill_switch=ks2,
+        )
+        payload = ckpt_handler.load_checkpoint(ckpt_path, model2)
+        opt2.load_state(payload)
+
+        assert ks2.history == ks1.history
+        assert ks2.epochs_seen == 6
+        assert ks2.below_threshold_count == 2
+
+        # Next flat epoch (epoch 7) must immediately hit patience=3 and raise StopIteration
+        with pytest.raises(StopIteration, match="Convergence rate stopping triggered"):
+            opt2.epoch_step(0.05)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def test_early_stopping_min_epochs_and_state_dict_resume() -> None:
+    """Verify EarlyStoppingKillSwitch min_epochs warmup protection and state persistence."""
+    ks = EarlyStoppingKillSwitch(patience=2, min_delta=1e-3, min_epochs=4)
+    # Epoch 1..4: best_metric=0.5, no improvement on 2..4, suppressed by min_epochs=4
+    ks.check_epoch(0.5)
+    ks.check_epoch(0.5)
+    ks.check_epoch(0.5)
+    ks.check_epoch(0.5)
+    assert ks.wait_count == 0
+    assert ks.epochs_seen == 4
+
+    # Epoch 5: first wait count; persist and restore into fresh switch
+    ks.check_epoch(0.5)
+    assert ks.wait_count == 1
+    saved = ks.state_dict()
+
+    ks_restored = EarlyStoppingKillSwitch(patience=2, min_delta=1e-3, min_epochs=4)
+    ks_restored.load_state_dict(saved)
+    assert ks_restored.wait_count == 1
+    assert ks_restored.best_metric == pytest.approx(0.5)
+    assert ks_restored.epochs_seen == 5
+
+    # Epoch 6: patience=2 exceeded -> StopIteration
+    with pytest.raises(StopIteration, match="Early stopping triggered"):
+        ks_restored.check_epoch(0.5)
+
+
+def test_training_engine_convergence_rate_integration() -> None:
+    """Test TrainingEngine stopping cleanly with injected ConvergenceRateKillSwitch."""
+    temp_dir = Path(tempfile.mkdtemp(prefix="test_conv_rate_engine_"))
+    try:
+        dataset = DummyPlasticityDataset(num_samples=4)
+        loader = DieDatasetSurfVolBatchLoader(
+            train_samples=dataset,
+            val_samples=dataset,
+            batch_size=2,
+        )
+        config = {
+            "spatial_dim": 2,
+            "surface_channels": 2,
+            "volume_channels": 2,
+            "latent_dim": 32,
+            "latent_geometry_points": 16,
+            "subsampled_geometry_points": 32,
+            "num_encoder_decoder_blocks": 1,
+            "num_heads": 2,
+        }
+        wrapper = SMARTModelWrapper(config=config)
+        loss_engine = RelativeL2LossEngine()
+        # High min_rate ensures guaranteed trigger within a few epochs
+        kill_switch = ConvergenceRateKillSwitch(
+            window_size=3,
+            min_rate=10.0,
+            patience=2,
+            min_epochs=0,
+        )
+        optimizer = OptimizerFactory.create_adamw(
+            wrapper.get_torch_module().parameters(),
+            lr=1e-3,
+            epochs=10,
+            kill_switch=kill_switch,
+        )
+        checkpointer = TorchCheckpointHandler(checkpoint_dir=temp_dir, keep_last_n=2)
+        logger = CliProgressMonitor(batch_size=2)
+
+        engine = TrainingEngine(
+            model_wrapper=wrapper,
+            batch_loader=loader,
+            loss_engine=loss_engine,
+            optimizer=optimizer,
+            checkpointer=checkpointer,
+            logger=logger,
+        )
+        results = engine.train(epochs=10, device=torch.device("cpu"))
+
+        assert results.get("early_stopped") is True
+        assert results.get("stopped_epoch") == 4
+        assert "Convergence rate stopping triggered" in str(results.get("stop_reason", ""))
+        assert results["best_checkpoint"].exists()
+        latest_payload = torch.load(temp_dir / "latest.pt", map_location="cpu", weights_only=False)
+        assert latest_payload.get("early_stopped") is True
+        assert "kill_switch_state_dict" in latest_payload
+        assert latest_payload["kill_switch_state_dict"]["epochs_seen"] == 4
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
 
 
 
