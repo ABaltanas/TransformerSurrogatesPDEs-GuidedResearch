@@ -88,7 +88,14 @@ PARAMETRIC_CONFIG: Dict[str, Union[Any, List[Any], Tuple[Any, ...]]] = {
     "batch_size": 32,                  # Training batch size (32 ensures L=9 and d=256 fit strictly in 12GB VRAM)
     "lr": 1e-4,                        # Initial learning rate
     "weight_decay": 1e-4,              # AdamW weight decay regularizer
-    "scheduler": "cosine",             # LR schedule: "cosine", "plateau", or "none"
+    "scheduler": "cosine",             # LR schedule: "cosine", "plateau", "warmup_cosine", or "none"
+    # Stopping strategy (mutually exclusive: set EITHER early_stopping_patience OR convergence_window, or both None)
+    "early_stopping_patience": None,   # Optional patience (epochs) for EarlyStoppingKillSwitch or None to disable
+    "early_stopping_min_delta": 1e-4,  # Minimum improvement delta for EarlyStoppingKillSwitch
+    "convergence_window": None,        # Optional rolling window W (epochs) for ConvergenceRateKillSwitch or None
+    "convergence_min_rate": 0.002,     # Min fractional log-loss decay per epoch (0.002 = 0.2%/epoch)
+    "convergence_patience": 3,         # Consecutive epochs below min_rate to trigger stop
+    "stopping_min_epochs": 0,          # Minimum epochs before either stopping switch can trigger (warmup protection)
     "max_grad_norm": 1.0,              # Gradient clipping threshold norm
     "use_amp": True,                   # Automatic mixed precision (AMP FP16)
 
@@ -308,6 +315,12 @@ def write_parametros_txt(
     lines.append(f"  lr:                           {run_config.get('lr')}")
     lines.append(f"  weight_decay:                 {run_config.get('weight_decay')}")
     lines.append(f"  scheduler:                    {run_config.get('scheduler')}")
+    lines.append(f"  early_stopping_patience:      {run_config.get('early_stopping_patience')}")
+    lines.append(f"  early_stopping_min_delta:     {run_config.get('early_stopping_min_delta', 1e-4)}")
+    lines.append(f"  convergence_window:           {run_config.get('convergence_window')}")
+    lines.append(f"  convergence_min_rate:         {run_config.get('convergence_min_rate', 0.002)}")
+    lines.append(f"  convergence_patience:         {run_config.get('convergence_patience', 3)}")
+    lines.append(f"  stopping_min_epochs:          {run_config.get('stopping_min_epochs', 0)}")
     lines.append(f"  max_grad_norm:                {run_config.get('max_grad_norm')}")
     lines.append(f"  use_amp:                      {run_config.get('use_amp')}")
 
@@ -348,6 +361,135 @@ def write_parametros_txt(
 # SUBPROCESS EXECUTION & METRICS EXTRACTION
 # ==============================================================================
 
+def validate_smart_run_config(run_config: Dict[str, Any]) -> None:
+    """Validate stopping-criterion consistency and bounds for a SMART run configuration."""
+    early_patience = run_config.get("early_stopping_patience")
+    conv_window = run_config.get("convergence_window")
+    if early_patience is not None and conv_window is not None:
+        raise ValueError(
+            "Mutually exclusive stopping criteria: configure either "
+            "'early_stopping_patience' OR 'convergence_window', not both."
+        )
+    if early_patience is not None and early_patience < 1:
+        raise ValueError(f"early_stopping_patience must be >= 1, got {early_patience}.")
+    if run_config.get("early_stopping_min_delta", 1e-4) < 0.0:
+        raise ValueError(
+            f"early_stopping_min_delta must be >= 0.0, got {run_config.get('early_stopping_min_delta')}."
+        )
+    if conv_window is not None and conv_window < 2:
+        raise ValueError(f"convergence_window must be >= 2, got {conv_window}.")
+    if run_config.get("convergence_min_rate", 0.002) < 0.0:
+        raise ValueError(
+            f"convergence_min_rate must be >= 0.0, got {run_config.get('convergence_min_rate')}."
+        )
+    if run_config.get("convergence_patience", 3) < 1:
+        raise ValueError(
+            f"convergence_patience must be >= 1, got {run_config.get('convergence_patience')}."
+        )
+    if run_config.get("stopping_min_epochs", 0) < 0:
+        raise ValueError(
+            f"stopping_min_epochs must be >= 0, got {run_config.get('stopping_min_epochs')}."
+        )
+
+
+def is_run_already_completed(models_dir: Path, target_epochs: int) -> bool:
+    """Return True if a run reached target_epochs or finished cleanly via early stopping."""
+    metrics_file = models_dir / "training_metrics.jsonl"
+    best_model_file = models_dir / "best_model.pt"
+    if not (metrics_file.exists() and best_model_file.exists()):
+        return False
+
+    try:
+        records = []
+        with open(metrics_file, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    records.append(json.loads(line))
+        if records and records[-1].get("epoch", 0) >= target_epochs:
+            return True
+    except Exception:
+        return False
+
+    param_txt_path = models_dir / "parametros.txt"
+    if param_txt_path.exists():
+        try:
+            content = param_txt_path.read_text(encoding="utf-8")
+            for line in content.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("early_stopped:") and stripped.endswith("True"):
+                    return True
+        except Exception:
+            pass
+
+    return False
+
+
+def build_train_command(
+    run_config: Dict[str, Any],
+    python_executable: str = sys.executable,
+) -> List[str]:
+    """Assemble the CLI command list invoking train_smart_temporal.py for one run."""
+    models_dir = Path(run_config["models_dir"])
+    results_dir = Path(run_config["results_dir"])
+    train_script = PROJECT_ROOT / "scripts" / "training" / "smart" / "train_smart_temporal.py"
+    cmd = [
+        python_executable,
+        str(train_script),
+        "--data_dir", str(run_config["data_dir"]),
+        "--models_dir", str(models_dir),
+        "--results_dir", str(results_dir),
+        "--epochs", str(run_config["epochs"]),
+        "--batch_size", str(run_config["batch_size"]),
+        "--lr", str(run_config["lr"]),
+        "--weight_decay", str(run_config["weight_decay"]),
+        "--scheduler", str(run_config["scheduler"]),
+        "--max_grad_norm", str(run_config["max_grad_norm"]),
+        "--parameter_channels", str(run_config["parameter_channels"]),
+        "--latent_dim", str(run_config["latent_dim"]),
+        "--latent_geo_points", str(run_config["latent_geo_points"]),
+        "--subsampled_points", str(run_config["subsampled_points"]),
+        "--num_blocks", str(run_config["num_blocks"]),
+        "--num_heads", str(run_config["num_heads"]),
+        "--pos_scale_factor", str(run_config["pos_scale_factor"]),
+        "--dropout", str(run_config["dropout"]),
+        "--device", str(run_config["device"]),
+        "--seed", str(run_config["seed"]),
+    ]
+    if run_config.get("early_stopping_patience") is not None:
+        cmd.extend([
+            "--early-stopping-patience",
+            str(run_config["early_stopping_patience"]),
+            "--early-stopping-min-delta",
+            str(run_config.get("early_stopping_min_delta", 1e-4)),
+        ])
+    elif run_config.get("convergence_window") is not None:
+        cmd.extend([
+            "--convergence-window",
+            str(run_config["convergence_window"]),
+            "--convergence-min-rate",
+            str(run_config.get("convergence_min_rate", 0.002)),
+            "--convergence-patience",
+            str(run_config.get("convergence_patience", 3)),
+        ])
+
+    if (
+        run_config.get("early_stopping_patience") is not None
+        or run_config.get("convergence_window") is not None
+    ) and run_config.get("stopping_min_epochs", 0) > 0:
+        cmd.extend(["--stopping-min-epochs", str(run_config["stopping_min_epochs"])])
+
+    if run_config.get("use_amp", True):
+        cmd.append("--use_amp")
+    else:
+        cmd.append("--no-use_amp")
+
+    latest_ckpt = models_dir / "latest.pt"
+    if latest_ckpt.exists():
+        cmd.extend(["--resume", str(latest_ckpt)])
+
+    return cmd
+
+
 def execute_single_training_run(
     run_config: Dict[str, Any],
     swept_keys: List[str],
@@ -378,8 +520,9 @@ def execute_single_training_run(
     Dict[str, Any]
         Dictionary with telemetry metrics and execution status.
     """
+    validate_smart_run_config(run_config)
+
     models_dir = Path(run_config["models_dir"])
-    results_dir = Path(run_config["results_dir"])
     models_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Audit trail (parametros.txt) is generated automatically by scripts/training/smart/train_smart_temporal.py
@@ -387,19 +530,7 @@ def execute_single_training_run(
 
     # 2. Check if run has already completed in a prior execution
     metrics_file = models_dir / "training_metrics.jsonl"
-    best_model_file = models_dir / "best_model.pt"
-    already_completed = False
-    if metrics_file.exists() and best_model_file.exists():
-        try:
-            records = []
-            with open(metrics_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    if line.strip():
-                        records.append(json.loads(line))
-            if records and records[-1].get("epoch", 0) >= run_config["epochs"]:
-                already_completed = True
-        except Exception:
-            already_completed = False
+    already_completed = is_run_already_completed(models_dir, run_config["epochs"])
 
     if already_completed:
         print("\n" + "=" * 80)
@@ -411,39 +542,7 @@ def execute_single_training_run(
         status = "SUCCESS"
         error_msg = None
     else:
-        # Build CLI arguments for scripts/training/smart/train_smart_temporal.py
-        train_script = PROJECT_ROOT / "scripts" / "training" / "smart" / "train_smart_temporal.py"
-        cmd = [
-            sys.executable,
-            str(train_script),
-            "--data_dir", str(run_config["data_dir"]),
-            "--models_dir", str(models_dir),
-            "--results_dir", str(results_dir),
-            "--epochs", str(run_config["epochs"]),
-            "--batch_size", str(run_config["batch_size"]),
-            "--lr", str(run_config["lr"]),
-            "--weight_decay", str(run_config["weight_decay"]),
-            "--scheduler", str(run_config["scheduler"]),
-            "--max_grad_norm", str(run_config["max_grad_norm"]),
-            "--parameter_channels", str(run_config["parameter_channels"]),
-            "--latent_dim", str(run_config["latent_dim"]),
-            "--latent_geo_points", str(run_config["latent_geo_points"]),
-            "--subsampled_points", str(run_config["subsampled_points"]),
-            "--num_blocks", str(run_config["num_blocks"]),
-            "--num_heads", str(run_config["num_heads"]),
-            "--pos_scale_factor", str(run_config["pos_scale_factor"]),
-            "--dropout", str(run_config["dropout"]),
-            "--device", str(run_config["device"]),
-            "--seed", str(run_config["seed"]),
-        ]
-        if run_config.get("use_amp", True):
-            cmd.append("--use_amp")
-        else:
-            cmd.append("--no-use_amp")
-
-        latest_ckpt = models_dir / "latest.pt"
-        if latest_ckpt.exists():
-            cmd.extend(["--resume", str(latest_ckpt)])
+        cmd = build_train_command(run_config)
 
         print("\n" + "=" * 80)
         print(f"[{run_index}/{total_runs}] EXECUTING RUN: {run_slug}")
@@ -659,6 +758,13 @@ def main() -> None:
             print(f"  * {k}: {swept_params[k]}")
     print("Execution Mode:          Strictly Sequential (1 model at a time)")
     print("=" * 80)
+
+    # 2. Validate every planned combination up front
+    for combo in combinations:
+        run_cfg = dict(fixed_params)
+        for k, val in zip(swept_keys, combo):
+            run_cfg[k] = val
+        validate_smart_run_config(run_cfg)
 
     # 3. Dry-run inspection
     if cli_args.dry_run:

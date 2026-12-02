@@ -373,3 +373,162 @@ def test_updet_generate_study_summary_with_list_params() -> None:
         assert rows[0]["dim"] == "128-256"
         assert rows[0]["num_layers"] == "3-3"
         assert float(rows[0]["best_val_loss"]) == pytest.approx(0.0421)
+
+
+def test_stopping_criteria_mutual_exclusion_validation() -> None:
+    """Verify both uPDEt and SMART parametric runners reject simultaneous stopping switches."""
+    from scripts.training.updet.run_parametric_study_temporal import (
+        validate_updet_run_config,
+    )
+    from scripts.training.smart.run_parametric_study_temporal import (
+        validate_smart_run_config,
+    )
+
+    valid_updet = {
+        "dim": [64, 128],
+        "num_layers": [2, 2],
+        "num_heads": [4, 8],
+        "ball_size": [32, 32],
+        "strides": [4],
+        "unpool_knn_k": 4,
+        "early_stopping_patience": None,
+        "convergence_window": 12,
+        "convergence_min_rate": 0.002,
+        "convergence_patience": 3,
+        "stopping_min_epochs": 10,
+    }
+    validate_updet_run_config(valid_updet)
+    validate_smart_run_config(
+        {
+            "early_stopping_patience": None,
+            "convergence_window": 12,
+            "convergence_min_rate": 0.002,
+            "convergence_patience": 3,
+            "stopping_min_epochs": 10,
+        }
+    )
+
+    # Setting both triggers mutual exclusion ValueError
+    with pytest.raises(ValueError, match="Mutually exclusive stopping criteria"):
+        validate_updet_run_config({**valid_updet, "early_stopping_patience": 10})
+    with pytest.raises(ValueError, match="Mutually exclusive stopping criteria"):
+        validate_smart_run_config(
+            {"early_stopping_patience": 10, "convergence_window": 12}
+        )
+
+    # Invalid convergence_window < 2 fails fast
+    with pytest.raises(ValueError, match="convergence_window must be >= 2"):
+        validate_updet_run_config({**valid_updet, "convergence_window": 1})
+    with pytest.raises(ValueError, match="convergence_window must be >= 2"):
+        validate_smart_run_config({"convergence_window": 1})
+
+
+def test_parametric_build_train_command_convergence_rate_flags() -> None:
+    """Verify convergence-rate and min-delta CLI flags are forwarded cleanly."""
+    from scripts.training.updet.run_parametric_study_temporal import (
+        build_train_command as build_updet_cmd,
+    )
+    from scripts.training.smart.run_parametric_study_temporal import (
+        build_train_command as build_smart_cmd,
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        models_dir = Path(tmpdir) / "run_conv"
+        models_dir.mkdir(parents=True)
+
+        updet_cfg = {
+            "data_dir": Path("data/processed/ds_plasticity_temporal"),
+            "models_dir": models_dir,
+            "results_dir": Path("results/TrainingAnalysis"),
+            "epochs": 200,
+            "batch_size": 16,
+            "optimizer": "lion",
+            "lr": 7e-5,
+            "min_lr": 1e-6,
+            "weight_decay": 1e-4,
+            "scheduler": "warmup_cosine",
+            "early_stopping_patience": None,
+            "convergence_window": 12,
+            "convergence_min_rate": 0.0025,
+            "convergence_patience": 4,
+            "stopping_min_epochs": 20,
+            "max_grad_norm": 1.0,
+            "cond_dim": 1,
+            "dim": [64, 128],
+            "num_layers": [2, 2],
+            "num_heads": [4, 8],
+            "ball_size": [32, 32],
+            "strides": [4],
+            "device": "cpu",
+            "seed": 42,
+        }
+        cmd_u = build_updet_cmd(updet_cfg, python_executable="python")
+        assert "--early-stopping-patience" not in cmd_u
+        assert cmd_u[cmd_u.index("--convergence-window") + 1] == "12"
+        assert cmd_u[cmd_u.index("--convergence-min-rate") + 1] == "0.0025"
+        assert cmd_u[cmd_u.index("--convergence-patience") + 1] == "4"
+        assert cmd_u[cmd_u.index("--stopping-min-epochs") + 1] == "20"
+
+        smart_cfg = {
+            "data_dir": Path("data/processed/ds_plasticity_temporal"),
+            "models_dir": models_dir,
+            "results_dir": Path("results/TrainingAnalysis"),
+            "epochs": 100,
+            "batch_size": 16,
+            "lr": 1e-4,
+            "weight_decay": 1e-4,
+            "scheduler": "cosine",
+            "early_stopping_patience": 10,
+            "early_stopping_min_delta": 5e-4,
+            "convergence_window": None,
+            "stopping_min_epochs": 15,
+            "max_grad_norm": 1.0,
+            "parameter_channels": 1,
+            "latent_dim": 128,
+            "latent_geo_points": 64,
+            "subsampled_points": 101,
+            "num_blocks": 3,
+            "num_heads": 8,
+            "pos_scale_factor": 1000.0,
+            "dropout": 0.0,
+            "use_amp": False,
+            "device": "cpu",
+            "seed": 42,
+        }
+        cmd_s = build_smart_cmd(smart_cfg, python_executable="python")
+        assert "--convergence-window" not in cmd_s
+        assert cmd_s[cmd_s.index("--early-stopping-patience") + 1] == "10"
+        assert cmd_s[cmd_s.index("--early-stopping-min-delta") + 1] == "0.0005"
+        assert cmd_s[cmd_s.index("--stopping-min-epochs") + 1] == "15"
+
+
+def test_is_run_already_completed_respects_early_stopping() -> None:
+    """Verify early-stopped runs below target_epochs are detected as already completed."""
+    from scripts.training.updet.run_parametric_study_temporal import (
+        is_run_already_completed as updet_completed,
+    )
+    from scripts.training.smart.run_parametric_study_temporal import (
+        is_run_already_completed as smart_completed,
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        models_dir = Path(tmpdir) / "run_es"
+        models_dir.mkdir(parents=True)
+        (models_dir / "best_model.pt").write_bytes(b"weights")
+        (models_dir / "training_metrics.jsonl").write_text(
+            '{"epoch": 38, "val": {"loss_total": 0.041}}\n',
+            encoding="utf-8",
+        )
+
+        # Without early_stopped marker, epoch 38 < 50 is incomplete
+        assert updet_completed(models_dir, target_epochs=50) is False
+        assert smart_completed(models_dir, target_epochs=50) is False
+
+        # With early_stopped: True in parametros.txt, run is completed
+        (models_dir / "parametros.txt").write_text(
+            "TRAINING OUTCOME & TELEMETRY:\n  early_stopped:                True\n",
+            encoding="utf-8",
+        )
+        assert updet_completed(models_dir, target_epochs=50) is True
+        assert smart_completed(models_dir, target_epochs=50) is True
+

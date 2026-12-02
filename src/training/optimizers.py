@@ -1,7 +1,7 @@
 """Optimization and learning rate schedule managers utilizing Bridge and Strategy patterns."""
 
 import math
-from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 from torch.optim import AdamW, Optimizer as TorchOptimizer
@@ -181,16 +181,33 @@ class EarlyStoppingKillSwitch(KillSwitch):
         Minimum change in metric to qualify as an improvement.
     mode : str, default='min'
         'min' if smaller metric is better (e.g. loss); 'max' if larger metric is better.
+    min_epochs : int, default=0
+        Minimum number of completed epochs before early stopping is allowed to trigger
+        (protects learning-rate warmup phase). Best metric is still tracked during warmup.
     """
 
-    def __init__(self, patience: int = 10, min_delta: float = 1e-4, mode: str = "min") -> None:
+    def __init__(
+        self,
+        patience: int = 10,
+        min_delta: float = 1e-4,
+        mode: str = "min",
+        min_epochs: int = 0,
+    ) -> None:
+        if patience < 1:
+            raise ValueError(f"patience must be >= 1, got {patience}")
+        if min_delta < 0.0:
+            raise ValueError(f"min_delta must be >= 0.0, got {min_delta}")
         if mode not in ("min", "max"):
             raise ValueError(f"Mode must be 'min' or 'max', got '{mode}'")
-        self.patience = patience
-        self.min_delta = min_delta
+        if min_epochs < 0:
+            raise ValueError(f"min_epochs must be >= 0, got {min_epochs}")
+        self.patience = int(patience)
+        self.min_delta = float(min_delta)
         self.mode = mode
+        self.min_epochs = int(min_epochs)
         self.best_metric: Optional[float] = None
         self.wait_count: int = 0
+        self.epochs_seen: int = 0
 
     def check_step(self, loss_val: float, grad_norm: float) -> bool:
         """Step check: early stopping only inspects epoch-level metrics."""
@@ -212,6 +229,8 @@ class EarlyStoppingKillSwitch(KillSwitch):
         if metric_val is None:
             return False
 
+        self.epochs_seen += 1
+
         if self.best_metric is None:
             self.best_metric = metric_val
             self.wait_count = 0
@@ -225,6 +244,8 @@ class EarlyStoppingKillSwitch(KillSwitch):
         if improved:
             self.best_metric = metric_val
             self.wait_count = 0
+        elif self.epochs_seen <= self.min_epochs:
+            self.wait_count = 0
         else:
             self.wait_count += 1
             if self.wait_count >= self.patience:
@@ -232,6 +253,158 @@ class EarlyStoppingKillSwitch(KillSwitch):
                     f"Early stopping triggered by KillSwitch: No improvement for {self.wait_count} epochs."
                 )
         return False
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return serializable internal state for checkpoint persistence."""
+        return {
+            "best_metric": self.best_metric,
+            "wait_count": self.wait_count,
+            "epochs_seen": self.epochs_seen,
+        }
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        """Restore internal state from a checkpoint payload."""
+        if "best_metric" in state:
+            self.best_metric = state["best_metric"]
+        if "wait_count" in state:
+            self.wait_count = int(state["wait_count"])
+        if "epochs_seen" in state:
+            self.epochs_seen = int(state["epochs_seen"])
+
+
+class ConvergenceRateKillSwitch(KillSwitch):
+    """Stopping strategy monitoring log-loss fractional decay rate over a rolling window.
+
+    Fits an ordinary least-squares (OLS) linear trend to ``log(max(metric_val, eps))``
+    across the most recent ``window_size`` epochs. The negated slope approximates the
+    scale-invariant fractional decrease per epoch (e.g. ``0.002`` = ``0.2%/epoch``).
+    Raises ``StopIteration`` once the decay rate remains below ``min_rate`` for
+    ``patience`` consecutive epochs after ``min_epochs`` have completed.
+
+    Parameters
+    ----------
+    window_size : int, default=12
+        Number of recent epochs ``W`` in the rolling regression window (must be >= 2).
+    min_rate : float, default=0.002
+        Minimum fractional log-loss decrease per epoch required to consider the curve
+        still converging (e.g. ``0.002`` = ``0.2%/epoch``). Must be >= 0.0.
+    patience : int, default=3
+        Number of consecutive epochs with ``decay_rate < min_rate`` before triggering.
+    min_epochs : int, default=0
+        Minimum number of completed epochs before stopping is allowed to trigger
+        (protects learning-rate warmup phase). History is still recorded during warmup.
+    eps : float, default=1e-12
+        Positive lower bound applied inside ``math.log(max(metric_val, eps))``.
+    """
+
+    def __init__(
+        self,
+        window_size: int = 12,
+        min_rate: float = 0.002,
+        patience: int = 3,
+        min_epochs: int = 0,
+        eps: float = 1e-12,
+    ) -> None:
+        if window_size < 2:
+            raise ValueError(f"window_size must be >= 2, got {window_size}")
+        if min_rate < 0.0:
+            raise ValueError(f"min_rate must be >= 0.0, got {min_rate}")
+        if patience < 1:
+            raise ValueError(f"patience must be >= 1, got {patience}")
+        if min_epochs < 0:
+            raise ValueError(f"min_epochs must be >= 0, got {min_epochs}")
+        if eps <= 0.0:
+            raise ValueError(f"eps must be > 0.0, got {eps}")
+
+        self.window_size = int(window_size)
+        self.min_rate = float(min_rate)
+        self.patience = int(patience)
+        self.min_epochs = int(min_epochs)
+        self.eps = float(eps)
+
+        self._x_mean: float = (self.window_size - 1) / 2.0
+        self._x_var_sum: float = self.window_size * (self.window_size**2 - 1) / 12.0
+
+        self.history: List[float] = []
+        self.epochs_seen: int = 0
+        self.below_threshold_count: int = 0
+        self.last_decay_rate: Optional[float] = None
+
+    def check_step(self, loss_val: float, grad_norm: float) -> bool:
+        """Step check: convergence rate stopping only inspects epoch-level metrics."""
+        return False
+
+    def check_epoch(self, metric_val: Optional[float]) -> bool:
+        """Evaluate epoch validation metric; raises StopIteration when log-loss decay stalls.
+
+        Parameters
+        ----------
+        metric_val : Optional[float]
+            Validation metric for the completed epoch.
+
+        Returns
+        -------
+        bool
+            Always False if healthy; raises StopIteration once convergence rate stalls.
+        """
+        if metric_val is None or math.isnan(metric_val) or math.isinf(metric_val):
+            return False
+
+        self.epochs_seen += 1
+        self.history.append(float(metric_val))
+        if len(self.history) > self.window_size:
+            self.history = self.history[-self.window_size :]
+
+        if len(self.history) < self.window_size:
+            return False
+
+        log_vals = [math.log(max(v, self.eps)) for v in self.history]
+        y_mean = sum(log_vals) / self.window_size
+        cov_xy = sum(
+            (idx - self._x_mean) * (y_val - y_mean)
+            for idx, y_val in enumerate(log_vals)
+        )
+        slope = cov_xy / self._x_var_sum
+        decay_rate = -slope
+        self.last_decay_rate = decay_rate
+
+        if self.epochs_seen < self.min_epochs:
+            self.below_threshold_count = 0
+            return False
+
+        if decay_rate < self.min_rate:
+            self.below_threshold_count += 1
+            if self.below_threshold_count >= self.patience:
+                raise StopIteration(
+                    f"Convergence rate stopping triggered by KillSwitch: "
+                    f"log-loss decay rate {decay_rate * 100:.3f}%/epoch < "
+                    f"{self.min_rate * 100:.3f}%/epoch over {self.window_size}-epoch window "
+                    f"for {self.below_threshold_count} consecutive epochs."
+                )
+        else:
+            self.below_threshold_count = 0
+
+        return False
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return serializable internal state for checkpoint persistence."""
+        return {
+            "history": list(self.history),
+            "epochs_seen": self.epochs_seen,
+            "below_threshold_count": self.below_threshold_count,
+            "last_decay_rate": self.last_decay_rate,
+        }
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        """Restore internal state from a checkpoint payload."""
+        if "history" in state and state["history"] is not None:
+            self.history = [float(v) for v in state["history"]][-self.window_size :]
+        if "epochs_seen" in state:
+            self.epochs_seen = int(state["epochs_seen"])
+        if "below_threshold_count" in state:
+            self.below_threshold_count = int(state["below_threshold_count"])
+        if "last_decay_rate" in state:
+            self.last_decay_rate = state["last_decay_rate"]
 
 
 class CompositeKillSwitch(KillSwitch):
@@ -257,6 +430,18 @@ class CompositeKillSwitch(KillSwitch):
         for ks in self.kill_switches:
             ks.check_epoch(metric_val)
         return False
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return serializable states for all aggregated kill switches."""
+        return {"kill_switches": [ks.state_dict() for ks in self.kill_switches]}
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        """Restore states for all aggregated kill switches when lengths match."""
+        child_states = state.get("kill_switches")
+        if isinstance(child_states, list) and len(child_states) == len(self.kill_switches):
+            for ks, child_state in zip(self.kill_switches, child_states):
+                if isinstance(child_state, dict):
+                    ks.load_state_dict(child_state)
 
 
 class OptimizerController(Optimizer):
@@ -419,6 +604,8 @@ class OptimizerController(Optimizer):
             states["scheduler_state_dict"] = self.scheduler.state_dict()
         if self.scaler is not None and hasattr(self.scaler, "state_dict"):
             states["scaler_state_dict"] = self.scaler.state_dict()
+        if self.kill_switch is not None and hasattr(self.kill_switch, "state_dict"):
+            states["kill_switch_state_dict"] = self.kill_switch.state_dict()
         return states
 
     def load_state(
@@ -463,6 +650,14 @@ class OptimizerController(Optimizer):
                 warnings.simplefilter("ignore")
                 for _ in range(step_scheduler_to_epoch):
                     self.scheduler.step()
+
+        if (
+            "kill_switch_state_dict" in checkpoint
+            and checkpoint["kill_switch_state_dict"] is not None
+            and self.kill_switch is not None
+            and hasattr(self.kill_switch, "load_state_dict")
+        ):
+            self.kill_switch.load_state_dict(checkpoint["kill_switch_state_dict"])
 
     def to(self, device: torch.device) -> None:
         """Move optimizer state tensors to the specified hardware device."""

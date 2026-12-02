@@ -34,6 +34,7 @@ from src.training.losses import (
 )
 from src.training.optimizers import (
     CompositeKillSwitch,
+    ConvergenceRateKillSwitch,
     EarlyStoppingKillSwitch,
     Lion,
     NaNOrDivergenceKillSwitch,
@@ -73,6 +74,7 @@ __all__ = [
     "Lion",
     "NaNOrDivergenceKillSwitch",
     "EarlyStoppingKillSwitch",
+    "ConvergenceRateKillSwitch",
     "CompositeKillSwitch",
     # Checkpointing
     "TorchCheckpointHandler",

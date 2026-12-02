@@ -97,7 +97,13 @@ PARAMETRIC_CONFIG: Dict[str, Union[Any, List[Any], Tuple[Any, ...]]] = {
     "min_lr": 1e-6,                    # Minimum learning rate floor for scheduler
     "weight_decay": 1e-4,              # Optimizer weight decay regularizer
     "scheduler": "warmup_cosine",      # LR schedule: "cosine", "plateau", "warmup_cosine", "none"
-    "early_stopping_patience": None,   # Optional patience (epochs) or None to disable
+    # Stopping strategy (mutually exclusive: set EITHER early_stopping_patience OR convergence_window, or both None)
+    "early_stopping_patience": None,   # Optional patience (epochs) for EarlyStoppingKillSwitch or None to disable
+    "early_stopping_min_delta": 1e-4,  # Minimum improvement delta for EarlyStoppingKillSwitch
+    "convergence_window": None,        # Optional rolling window W (epochs) for ConvergenceRateKillSwitch or None
+    "convergence_min_rate": 0.002,     # Min fractional log-loss decay per epoch (0.002 = 0.2%/epoch)
+    "convergence_patience": 3,         # Consecutive epochs below min_rate to trigger stop
+    "stopping_min_epochs": 0,          # Minimum epochs before either stopping switch can trigger (warmup protection)
     "max_grad_norm": 1.0,              # Gradient clipping threshold norm
 
     # ─── EXECUTION & ENVIRONMENT ──────────────────────────────────────────────
@@ -392,6 +398,34 @@ def validate_updet_run_config(run_config: Dict[str, Any]) -> None:
     if run_config.get("unpool_knn_k", 4) < 1:
         raise ValueError(f"unpool_knn_k must be >= 1, got {run_config.get('unpool_knn_k')}.")
 
+    early_patience = run_config.get("early_stopping_patience")
+    conv_window = run_config.get("convergence_window")
+    if early_patience is not None and conv_window is not None:
+        raise ValueError(
+            "Mutually exclusive stopping criteria: configure either "
+            "'early_stopping_patience' OR 'convergence_window', not both."
+        )
+    if early_patience is not None and early_patience < 1:
+        raise ValueError(f"early_stopping_patience must be >= 1, got {early_patience}.")
+    if run_config.get("early_stopping_min_delta", 1e-4) < 0.0:
+        raise ValueError(
+            f"early_stopping_min_delta must be >= 0.0, got {run_config.get('early_stopping_min_delta')}."
+        )
+    if conv_window is not None and conv_window < 2:
+        raise ValueError(f"convergence_window must be >= 2, got {conv_window}.")
+    if run_config.get("convergence_min_rate", 0.002) < 0.0:
+        raise ValueError(
+            f"convergence_min_rate must be >= 0.0, got {run_config.get('convergence_min_rate')}."
+        )
+    if run_config.get("convergence_patience", 3) < 1:
+        raise ValueError(
+            f"convergence_patience must be >= 1, got {run_config.get('convergence_patience')}."
+        )
+    if run_config.get("stopping_min_epochs", 0) < 0:
+        raise ValueError(
+            f"stopping_min_epochs must be >= 0, got {run_config.get('stopping_min_epochs')}."
+        )
+
 
 def generate_run_slug(swept_keys: List[str], run_config: Dict[str, Any]) -> str:
     """Construct a meaningful folder name derived exclusively from swept parameter values.
@@ -539,6 +573,11 @@ def write_parametros_txt(
     lines.append(f"  weight_decay:                 {run_config.get('weight_decay')}")
     lines.append(f"  scheduler:                    {run_config.get('scheduler')}")
     lines.append(f"  early_stopping_patience:      {run_config.get('early_stopping_patience')}")
+    lines.append(f"  early_stopping_min_delta:     {run_config.get('early_stopping_min_delta', 1e-4)}")
+    lines.append(f"  convergence_window:           {run_config.get('convergence_window')}")
+    lines.append(f"  convergence_min_rate:         {run_config.get('convergence_min_rate', 0.002)}")
+    lines.append(f"  convergence_patience:         {run_config.get('convergence_patience', 3)}")
+    lines.append(f"  stopping_min_epochs:          {run_config.get('stopping_min_epochs', 0)}")
     lines.append(f"  max_grad_norm:                {run_config.get('max_grad_norm')}")
 
     # Environment configuration
@@ -646,7 +685,27 @@ def build_train_command(
         cmd.extend(["--strides", *[str(v) for v in run_config["strides"]]])
 
     if run_config.get("early_stopping_patience") is not None:
-        cmd.extend(["--early-stopping-patience", str(run_config["early_stopping_patience"])])
+        cmd.extend([
+            "--early-stopping-patience",
+            str(run_config["early_stopping_patience"]),
+            "--early-stopping-min-delta",
+            str(run_config.get("early_stopping_min_delta", 1e-4)),
+        ])
+    elif run_config.get("convergence_window") is not None:
+        cmd.extend([
+            "--convergence-window",
+            str(run_config["convergence_window"]),
+            "--convergence-min-rate",
+            str(run_config.get("convergence_min_rate", 0.002)),
+            "--convergence-patience",
+            str(run_config.get("convergence_patience", 3)),
+        ])
+
+    if (
+        run_config.get("early_stopping_patience") is not None
+        or run_config.get("convergence_window") is not None
+    ) and run_config.get("stopping_min_epochs", 0) > 0:
+        cmd.extend(["--stopping-min-epochs", str(run_config["stopping_min_epochs"])])
 
     if not run_config.get("rotate", True):
         cmd.append("--no_rotate")
@@ -662,6 +721,38 @@ def build_train_command(
         cmd.extend(["--resume", str(latest_ckpt)])
 
     return cmd
+
+
+def is_run_already_completed(models_dir: Path, target_epochs: int) -> bool:
+    """Return True if a run reached target_epochs or finished cleanly via early stopping."""
+    metrics_file = models_dir / "training_metrics.jsonl"
+    best_model_file = models_dir / "best_model.pt"
+    if not (metrics_file.exists() and best_model_file.exists()):
+        return False
+
+    try:
+        records = []
+        with open(metrics_file, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    records.append(json.loads(line))
+        if records and records[-1].get("epoch", 0) >= target_epochs:
+            return True
+    except Exception:
+        return False
+
+    param_txt_path = models_dir / "parametros.txt"
+    if param_txt_path.exists():
+        try:
+            content = param_txt_path.read_text(encoding="utf-8")
+            for line in content.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("early_stopped:") and stripped.endswith("True"):
+                    return True
+        except Exception:
+            pass
+
+    return False
 
 
 def execute_single_training_run(
@@ -702,19 +793,7 @@ def execute_single_training_run(
 
     # 2. Check if run has already completed in a prior execution
     metrics_file = models_dir / "training_metrics.jsonl"
-    best_model_file = models_dir / "best_model.pt"
-    already_completed = False
-    if metrics_file.exists() and best_model_file.exists():
-        try:
-            records = []
-            with open(metrics_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    if line.strip():
-                        records.append(json.loads(line))
-            if records and records[-1].get("epoch", 0) >= run_config["epochs"]:
-                already_completed = True
-        except Exception:
-            already_completed = False
+    already_completed = is_run_already_completed(models_dir, run_config["epochs"])
 
     if already_completed:
         print("\n" + "=" * 80)
