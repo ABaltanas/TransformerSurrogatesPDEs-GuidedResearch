@@ -1,0 +1,61 @@
+{
+  "checkpoint": "models/uPDEt/lion_bs16_vs_bs1_study/batch_size_1_epochs_45_lr_2.5e-5_extended/best_model.pt",
+  "physical_metrics": {
+    "rel_l2_overall": 0.12953444704122616,
+    "joint_4channel_rel_l2": 0.00237929926389692,
+    "l_inf_max_mm": 0.9270074666042021,
+    "surface_rel_l2": 0.1086211149574527,
+    "volume_rel_l2": 0.13640267234075065,
+    "sobolev_h1_semi_norm": 0.2668342419402817
+  },
+  "feasibility_metrics": {
+    "max_die_penetration_mm": 0.0,
+    "mean_die_penetration_mm": 0.0,
+    "penetration_violation_rate_pct": 0.0,
+    "contact_feasibility_pass": 1.0
+  },
+  "computational_metrics": {
+    "inference_latency_ms_per_sample": 1.731657600402832,
+    "peak_vram_mb": 101.3466796875,
+    "total_parameters": 1197074.0,
+    "trainable_parameters": 1197074.0,
+    "surrogate_speedup_vs_fem": 69297.76416081599
+  },
+  "training_kpis": {
+    "total_epochs": 45,
+    "best_epoch": 39,
+    "best_val_loss": 0.09389520719248269,
+    "best_train_loss": 0.07940209905434555,
+    "initial_train_loss": 0.9172321910045834,
+    "initial_val_loss": 0.8472494629211724,
+    "final_train_loss": 0.07796320974299063,
+    "final_val_loss": 0.09404108076622443,
+    "best_val_loss_surf": 0.028923202543852052,
+    "best_val_loss_vol": 0.06497200459873836,
+    "best_train_loss_surf": 0.023980758045641575,
+    "best_train_loss_vol": 0.05542134103002415,
+    "final_val_loss_surf": 0.02904363857066658,
+    "final_val_loss_vol": 0.06499744162096509,
+    "train_loss_reduction_pct": 91.50016642377076,
+    "val_loss_reduction_pct": 88.91764335043094,
+    "generalization_gap_best": 0.014493108138137145,
+    "generalization_gap_final": 0.016077871023233797,
+    "initial_lr": 2.5e-05,
+    "final_lr": 1e-07,
+    "min_lr": 1e-07,
+    "convergence_status": "Strong Convergence (88.9% Error Drop, Peak at Epoch 39)"
+  },
+  "training_artifacts": {
+    "training_curves_plot": "/home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/results/TrainingAnalysis/ds_plasticity_temporal/uPDEt/lion_bs16_vs_bs1_study/epochs_45_batch_1_lr_1e-6/batch_size_1_epochs_45_lr_2.5e-5_extended/training_curves.png",
+    "training_history_csv": "/home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/results/TrainingAnalysis/ds_plasticity_temporal/uPDEt/lion_bs16_vs_bs1_study/epochs_45_batch_1_lr_1e-6/batch_size_1_epochs_45_lr_2.5e-5_extended/training_history.csv",
+    "training_metrics_log": "/home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/results/TrainingAnalysis/ds_plasticity_temporal/uPDEt/lion_bs16_vs_bs1_study/epochs_45_batch_1_lr_1e-6/batch_size_1_epochs_45_lr_2.5e-5_extended/training_metrics.jsonl"
+  },
+  "exported_artifacts": {
+    "markdown_report": "/home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/results/TrainingAnalysis/ds_plasticity_temporal/uPDEt/lion_bs16_vs_bs1_study/epochs_45_batch_1_lr_1e-6/batch_size_1_epochs_45_lr_2.5e-5_extended/evaluation_summary.md",
+    "json_report": "/home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/results/TrainingAnalysis/ds_plasticity_temporal/uPDEt/lion_bs16_vs_bs1_study/epochs_45_batch_1_lr_1e-6/batch_size_1_epochs_45_lr_2.5e-5_extended/evaluation_metrics.json",
+    "training_curves_plot": "/home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/results/TrainingAnalysis/ds_plasticity_temporal/uPDEt/lion_bs16_vs_bs1_study/epochs_45_batch_1_lr_1e-6/batch_size_1_epochs_45_lr_2.5e-5_extended/training_curves.png",
+    "training_history_csv": "/home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/results/TrainingAnalysis/ds_plasticity_temporal/uPDEt/lion_bs16_vs_bs1_study/epochs_45_batch_1_lr_1e-6/batch_size_1_epochs_45_lr_2.5e-5_extended/training_history.csv",
+    "training_metrics_log": "/home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/results/TrainingAnalysis/ds_plasticity_temporal/uPDEt/lion_bs16_vs_bs1_study/epochs_45_batch_1_lr_1e-6/batch_size_1_epochs_45_lr_2.5e-5_extended/training_metrics.jsonl",
+    "contour_plot": "/home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/results/TrainingAnalysis/ds_plasticity_temporal/uPDEt/lion_bs16_vs_bs1_study/epochs_45_batch_1_lr_1e-6/batch_size_1_epochs_45_lr_2.5e-5_extended/evaluation_contours.png"
+  }
+}
