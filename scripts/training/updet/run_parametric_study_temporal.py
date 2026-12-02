@@ -53,11 +53,14 @@ LIST_VALUED_PARAMS: FrozenSet[str] = frozenset(
     {"dim", "num_layers", "num_heads", "ball_size", "strides"}
 )
 
-DEFAULT_EXPERIMENT_NAME: str = "lion_batch_study"
+DEFAULT_EXPERIMENT_NAME: str = "lion_bs16_vs_bs1_study"
 
 # Explicit custom parameter combinations (set to None or [] to use Cartesian sweep over PARAMETRIC_CONFIG).
 # Ideal when varying coupled hierarchy parameters (e.g. 2-level vs 3-level dim/num_heads/strides).
-CUSTOM_COMBINATIONS: Optional[List[Dict[str, Any]]] = None
+CUSTOM_COMBINATIONS: Optional[List[Dict[str, Any]]] = [
+    {"batch_size": 16, "epochs": 200, "lr": 7e-5},
+    {"batch_size": 1, "epochs": 15, "lr": 2.5e-5},
+]
 
 PARAMETRIC_CONFIG: Dict[str, Union[Any, List[Any], Tuple[Any, ...]]] = {
     # ─── UPDET-KNN ARCHITECTURE HYPERPARAMETERS (DEFAULTS) ────────────────────
