@@ -76,7 +76,8 @@ class BatchedInferenceRunner(InferenceRunner):
 
                 for k, v in preds.items():
                     if isinstance(v, torch.Tensor):
-                        arr = v.detach().cpu().numpy()
+                        tensor_cpu = v.detach().float().cpu() if v.dtype == torch.bfloat16 else v.detach().cpu()
+                        arr = tensor_cpu.numpy()
                         if k not in collected_outputs:
                             collected_outputs[k] = []
                         collected_outputs[k].append(arr)
