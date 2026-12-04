@@ -8,6 +8,20 @@
 !/models/**/
 !/models/**/.gitkeep
 
+# Experiment and analysis outputs (keep empty root folder via .gitkeep)
+/results/*
+!/results/.gitkeep
+
+# Local checkpoint weights saved outside models/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Reference literature PDFs (copyrighted; linked via arXiv/DOI in docs)
+/doc/papers/*.pdf
+/doc/studies/*.pdf
+
 # Third-party reference repositories
 # (Uncomment / keep ignored if manually cloned; comment out if using git submodule)
 # external/
@@ -47,12 +61,24 @@ venv.bak/
 # Jupyter Notebook checkpoints
 .ipynb_checkpoints/
 
-# Logging & experiment trackers (if stored outside results/)
+# Logging, cluster jobs & experiment trackers (if stored outside results/)
 wandb/
 *.log
+slurm-*.out
+slurm-*.err
+
+# Test, lint & type-check caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 
 # Local refactoring & implementation planning drafts
 /doc/arquitecture/planningImplementations/
+
+# Machine-specific agent skills (contains local IPs/SSH paths)
+/.agents/skills/syncResultsFolder/
 
 # IDE / OS specific files
 .vscode/

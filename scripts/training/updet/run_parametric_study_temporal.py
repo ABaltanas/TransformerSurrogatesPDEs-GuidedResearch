@@ -53,14 +53,11 @@ LIST_VALUED_PARAMS: FrozenSet[str] = frozenset(
     {"dim", "num_layers", "num_heads", "ball_size", "strides"}
 )
 
-DEFAULT_EXPERIMENT_NAME: str = "lion_bs16_vs_bs1_study"
+DEFAULT_EXPERIMENT_NAME: str = "uPDEt_BatchSize_Exp"
 
 # Explicit custom parameter combinations (set to None or [] to use Cartesian sweep over PARAMETRIC_CONFIG).
 # Ideal when varying coupled hierarchy parameters (e.g. 2-level vs 3-level dim/num_heads/strides).
-CUSTOM_COMBINATIONS: Optional[List[Dict[str, Any]]] = [
-    {"batch_size": 16, "epochs": 200, "lr": 7e-5},
-    {"batch_size": 1, "epochs": 15, "lr": 2.5e-5},
-]
+CUSTOM_COMBINATIONS: Optional[List[Dict[str, Any]]] = None
 
 PARAMETRIC_CONFIG: Dict[str, Union[Any, List[Any], Tuple[Any, ...]]] = {
     # ─── UPDET-KNN ARCHITECTURE HYPERPARAMETERS (DEFAULTS) ────────────────────
@@ -72,38 +69,39 @@ PARAMETRIC_CONFIG: Dict[str, Union[Any, List[Any], Tuple[Any, ...]]] = {
     "volume_channels": 2,              # Continuum interior displacement vector (u_x, u_y)
     "cond_dim": 1,                     # Normalized time conditioning t in [0, 1]
 
-    # Hierarchical PointCloudModel default capacity parameters
-    # Flat list = fixed value; nested list (e.g. [[64, 128], [128, 256]]) = sweep candidates.
-    "dim": [64, 128],                  # Hidden feature dimensions per hierarchy level
-    "num_layers": [2, 2],              # Transformer blocks per hierarchy level
-    "num_heads": [4, 8],               # Attention heads per hierarchy level (must divide dim)
-    "ball_size": [32, 32],             # Ball-tree partition size per hierarchy level
-    "strides": [4],                    # Down-pooling strides between levels (len = len(dim) - 1)
+    # Hierarchical PointCloudModel default capacity parameters (1-level global attention)
+    "dim": [256],                      # Hidden feature dimensions per hierarchy level
+    "num_layers": [4],                 # Transformer blocks per hierarchy level
+    "num_heads": [8],                  # Attention heads per hierarchy level (must divide dim)
+    "ball_size": [128],                # Must divide padded N=128 (101->128); 128 = 1 global ball
+    "strides": [],                     # Empty for single-level uPDEt (len = len(dim) - 1 = 0)
     "unpool_knn_k": 4,                 # Coarse neighbors for k-NN cross-attention unpooling
     "rotate": True,                    # Alternating rotated ball-tree partitions on odd layers
     "dropout": 0.0,                    # Dropout probability
     "mlp_ratio": 2.0,                  # FFN expansion multiplier
     "activation": "gelu",              # Non-linearity: "gelu", "relu", "silu", "leaky_relu"
-    "precision": "bf16",               # Internal model precision: "bf16", "fp32", "fp16" (auto-downgrades bf16->fp32 on pre-Ampere)
-    "attention_backend": "auto",       # Attention backend: "auto" (FlashAttn on Ampere+, SDPA on pre-Ampere/CPU), "flash", "sdpa"
+    "precision": "fp32",               # Internal model precision: "bf16", "fp32", "fp16"
+    "attention_backend": "auto",       # Attention backend: "auto", "flash", "sdpa"
     "pad_2d_to_3d": False,             # Append zero z-coord for 3D-only balltree builds
     "use_checkpointing": False,        # Gradient checkpointing inside PointCloudModel blocks
 
-    # ─── OPTIMIZATION & TRAINING HYPERPARAMETERS (OPTION A: LION BATCH SWEEP) ─
-    "epochs": 50,                      # Number of training epochs per run (matches SMART LION study)
-    "batch_size": [64, 32, 16, 8],     # Swept batch sizes (from AdamW baseline down to SMART sweet spot)
+    # ─── OPTIMIZATION & TRAINING HYPERPARAMETERS (LION BATCH SWEEP) ───────────
+    "epochs": 300,                     # Max epochs cap; ConvergenceRateKillSwitch stops once flat
+    "batch_size": [32, 16, 8, 1],      # Swept batch sizes
     "optimizer": "lion",               # Optimizer: "adamw" or "lion"
-    "lr": 1e-4,                        # Initial learning rate (matches SMART LION study)
+    "lr": 1e-4,                        # Initial learning rate
     "min_lr": 1e-6,                    # Minimum learning rate floor for scheduler
     "weight_decay": 1e-4,              # Optimizer weight decay regularizer
     "scheduler": "warmup_cosine",      # LR schedule: "cosine", "plateau", "warmup_cosine", "none"
-    # Stopping strategy (mutually exclusive: set EITHER early_stopping_patience OR convergence_window, or both None)
-    "early_stopping_patience": None,   # Optional patience (epochs) for EarlyStoppingKillSwitch or None to disable
-    "early_stopping_min_delta": 1e-4,  # Minimum improvement delta for EarlyStoppingKillSwitch
-    "convergence_window": None,        # Optional rolling window W (epochs) for ConvergenceRateKillSwitch or None
-    "convergence_min_rate": 0.002,     # Min fractional log-loss decay per epoch (0.002 = 0.2%/epoch)
-    "convergence_patience": 3,         # Consecutive epochs below min_rate to trigger stop
-    "stopping_min_epochs": 0,          # Minimum epochs before either stopping switch can trigger (warmup protection)
+
+    # Stopping strategy (mutually exclusive: keep early_stopping_patience=None)
+    "early_stopping_patience": None,   # Disabled (mutually exclusive with convergence_window)
+    "early_stopping_min_delta": 1e-4,  # Unused when early_stopping_patience is None
+    "convergence_window": 12,          # Rolling window W=12 epochs for log-loss OLS slope
+    "convergence_min_rate": 0.002,     # Stop if decay < 0.2%/epoch
+    "convergence_patience": 3,         # Require 3 consecutive stalled epochs
+    "stopping_min_epochs": 35,         # Protect 10% warmup of 300 epochs (30 ep)
+
     "max_grad_norm": 1.0,              # Gradient clipping threshold norm
 
     # ─── EXECUTION & ENVIRONMENT ──────────────────────────────────────────────
