@@ -1,0 +1,5 @@
+rank,run_identifier,status,batch_size,best_val_loss,best_epoch,final_train_loss,duration_seconds
+1,batch_size_8,SUCCESS,8,4.781120e-02,122,4.597789e-02,33373.4
+2,batch_size_16,SUCCESS,16,6.362857e-02,83,6.048657e-02,18769.4
+3,batch_size_32,SUCCESS,32,6.840084e-02,72,6.160080e-02,16645.6
+4,batch_size_1,SUCCESS,1,2.073880e-01,34,2.354194e-01,40170.6

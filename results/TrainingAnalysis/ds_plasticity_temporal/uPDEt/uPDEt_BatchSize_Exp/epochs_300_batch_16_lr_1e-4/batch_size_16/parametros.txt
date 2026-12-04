@@ -1,0 +1,59 @@
+================================================================================
+UPDET-KNN SURROGATE MODEL - TEMPORAL TRAINING CONFIGURATION AUDIT
+================================================================================
+Timestamp:             2026-12-03 04:29:24 UTC
+Execution Script:      scripts/training/updet/train_updet_temporal.py
+Data Directory:        /home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/data/processed/ds_plasticity_temporal
+Models Directory:      /home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/models/uPDEt/uPDEt_BatchSize_Exp/batch_size_16
+Results Directory:     /home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/results/TrainingAnalysis
+--------------------------------------------------------------------------------
+TRAINING & OPTIMIZATION CONFIGURATION:
+  epochs:                       300
+  batch_size:                   16
+  optimizer:                    lion
+  lr:                           0.0001
+  min_lr:                       1e-06
+  weight_decay:                 0.0001
+  scheduler:                    warmup_cosine
+  early_stopping_patience:      None
+  early_stopping_min_delta:     0.0001
+  convergence_window:           12
+  convergence_min_rate:         0.002
+  convergence_patience:         3
+  stopping_min_epochs:          35
+  max_grad_norm:                1.0
+  device:                       cuda
+  seed:                         42
+--------------------------------------------------------------------------------
+UPDET-KNN ARCHITECTURE CONFIGURATION:
+  spatial_dim:                  2
+  pad_2d_to_3d:                 False
+  in_channels:                  0
+  out_channels:                 2
+  surface_channels:             2
+  volume_channels:              2
+  cond_dim:                     1
+  dim:                          [256]
+  num_layers:                   [4]
+  num_heads:                    [8]
+  ball_size:                    [128]
+  strides:                      [4]
+  unpool_knn_k:                 4
+  rotate:                       True
+  dropout:                      0.0
+  mlp_ratio:                    2.0
+  activation:                   gelu
+  precision:                    fp32
+  attention_backend:            auto (resolved: flash)
+  use_checkpointing:            False
+--------------------------------------------------------------------------------
+TRAINING OUTCOME & TELEMETRY:
+  Best Validation Loss:         6.362857e-02
+  Best Checkpoint Epoch:        83 / 300
+  Total Val Loss Reduction:     92.6%
+  Elapsed Wall-Clock Time:      18760.2 s
+  Best Checkpoint Path:         /home/arturo/GuidedResearch/TransformerSurrogatesPDEs-GuidedResearch/models/uPDEt/uPDEt_BatchSize_Exp/batch_size_16/best_model.pt
+  early_stopped:                True
+  stopped_epoch:                83
+  stop_reason:                  Convergence rate stopping triggered by KillSwitch: log-loss decay rate 0.155%/epoch < 0.200%/epoch over 12-epoch window for 3 consecutive epochs.
+================================================================================
