@@ -29,16 +29,29 @@ class TrainingEngine:
     ----------
     model_wrapper : ModelWrapper
         Wrapper housing and executing the neural network architecture.
+        Built-in options (``src.training.wrappers``):
+        ``SMARTModelWrapper``, ``UPDEtModelWrapper``.
     batch_loader : BatchLoader
         DataModule-style loader owning split DataLoaders and batch collation.
+        Built-in options (``src.training.batch_loaders``):
+        ``DieDatasetSurfVolBatchLoader``, ``StandardBatchLoader``.
     loss_engine : LossEngine
         Objective calculation strategy.
+        Built-in options (``src.training.losses``):
+        ``RelativeL2LossEngine``, ``MSELossEngine``, ``CompositePhysicsLossEngine``.
     optimizer : Optimizer
         Optimizer and learning rate schedule manager.
+        Built-in options (``src.training.optimizers``):
+        ``OptimizerFactory.create(...)`` (returns ``OptimizerController`` with
+        AdamW/Lion, schedulers, and optional ``KillSwitch``), ``StandardOptimizer``.
     checkpointer : CheckpointHandler
         Checkpoint persistence manager.
+        Built-in options (``src.training.checkpoints``):
+        ``TorchCheckpointHandler``.
     logger : TelemetryLogger
         Telemetry and metrics logging observer.
+        Built-in options (``src.training.loggers``):
+        ``CliProgressMonitor``, ``JsonMetricsLogger``, ``CompositeTelemetryLogger``.
     use_amp : bool, default=False
         Enable automatic mixed precision (FP16) on CUDA devices.
 
@@ -47,6 +60,10 @@ class TrainingEngine:
     TypeError
         If ``batch_loader.BATCH_TYPE`` is not compatible with
         ``model_wrapper.EXPECTED_BATCH_TYPE``.
+
+    See Also
+    --------
+    doc/architecture/training_engine/components.md : Full catalog of injectable strategies.
     """
 
     def __init__(

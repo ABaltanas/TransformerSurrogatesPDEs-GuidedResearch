@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import pytest
 
-from scripts.training.smart.run_parametric_study_temporal import (
+from scripts.training.runners.smart.run_parametric_study_temporal import (
     format_value_for_slug,
     generate_run_slug,
     generate_study_summary,
@@ -186,7 +186,7 @@ def test_generate_study_summary() -> None:
 
 def test_updet_format_value_and_slug() -> None:
     """Test slug formatting for both scalars and uPDEt hierarchy lists."""
-    from scripts.training.updet.run_parametric_study_temporal import (
+    from scripts.training.runners.updet.run_parametric_study_temporal import (
         format_value_for_slug as updet_format,
         generate_run_slug as updet_slug,
     )
@@ -206,7 +206,7 @@ def test_updet_format_value_and_slug() -> None:
 
 def test_updet_identify_swept_parameters_with_hierarchy_lists() -> None:
     """Flat hierarchy lists stay fixed; nested lists and scalar lists trigger sweeps."""
-    from scripts.training.updet.run_parametric_study_temporal import (
+    from scripts.training.runners.updet.run_parametric_study_temporal import (
         identify_swept_parameters as updet_identify,
     )
 
@@ -235,7 +235,7 @@ def test_updet_identify_swept_parameters_with_hierarchy_lists() -> None:
 
 def test_updet_validate_run_config() -> None:
     """Validate hierarchy alignment, head divisibility, and stride length checks."""
-    from scripts.training.updet.run_parametric_study_temporal import (
+    from scripts.training.runners.updet.run_parametric_study_temporal import (
         validate_updet_run_config,
     )
 
@@ -274,7 +274,7 @@ def test_updet_validate_run_config() -> None:
 
 def test_updet_build_train_command() -> None:
     """Verify multi-value hierarchy CLI flags, boolean flags, and auto-resume."""
-    from scripts.training.updet.run_parametric_study_temporal import build_train_command
+    from scripts.training.runners.updet.run_parametric_study_temporal import build_train_command
 
     with tempfile.TemporaryDirectory() as tmpdir:
         models_dir = Path(tmpdir) / "models" / "uPDEt" / "exp1" / "dim_64-128"
@@ -313,7 +313,7 @@ def test_updet_build_train_command() -> None:
         }
 
         cmd = build_train_command(cfg, python_executable="python")
-        assert cmd[1].endswith("scripts/training/updet/train_updet_temporal.py")
+        assert cmd[1].endswith("scripts/training/runners/updet/train_updet_temporal.py")
         dim_idx = cmd.index("--dim")
         assert cmd[dim_idx + 1 : dim_idx + 3] == ["64", "128"]
         strides_idx = cmd.index("--strides")
@@ -327,7 +327,7 @@ def test_updet_build_train_command() -> None:
 
 def test_updet_generate_study_summary_with_list_params() -> None:
     """Verify CSV and Markdown leaderboards handle list-valued swept parameters cleanly."""
-    from scripts.training.updet.run_parametric_study_temporal import (
+    from scripts.training.runners.updet.run_parametric_study_temporal import (
         generate_study_summary as updet_summary,
     )
 
@@ -377,10 +377,10 @@ def test_updet_generate_study_summary_with_list_params() -> None:
 
 def test_stopping_criteria_mutual_exclusion_validation() -> None:
     """Verify both uPDEt and SMART parametric runners reject simultaneous stopping switches."""
-    from scripts.training.updet.run_parametric_study_temporal import (
+    from scripts.training.runners.updet.run_parametric_study_temporal import (
         validate_updet_run_config,
     )
-    from scripts.training.smart.run_parametric_study_temporal import (
+    from scripts.training.runners.smart.run_parametric_study_temporal import (
         validate_smart_run_config,
     )
 
@@ -425,10 +425,10 @@ def test_stopping_criteria_mutual_exclusion_validation() -> None:
 
 def test_parametric_build_train_command_convergence_rate_flags() -> None:
     """Verify convergence-rate and min-delta CLI flags are forwarded cleanly."""
-    from scripts.training.updet.run_parametric_study_temporal import (
+    from scripts.training.runners.updet.run_parametric_study_temporal import (
         build_train_command as build_updet_cmd,
     )
-    from scripts.training.smart.run_parametric_study_temporal import (
+    from scripts.training.runners.smart.run_parametric_study_temporal import (
         build_train_command as build_smart_cmd,
     )
 
@@ -504,10 +504,10 @@ def test_parametric_build_train_command_convergence_rate_flags() -> None:
 
 def test_is_run_already_completed_respects_early_stopping() -> None:
     """Verify early-stopped runs below target_epochs are detected as already completed."""
-    from scripts.training.updet.run_parametric_study_temporal import (
+    from scripts.training.runners.updet.run_parametric_study_temporal import (
         is_run_already_completed as updet_completed,
     )
-    from scripts.training.smart.run_parametric_study_temporal import (
+    from scripts.training.runners.smart.run_parametric_study_temporal import (
         is_run_already_completed as smart_completed,
     )
 
@@ -531,4 +531,81 @@ def test_is_run_already_completed_respects_early_stopping() -> None:
         )
         assert updet_completed(models_dir, target_epochs=50) is True
         assert smart_completed(models_dir, target_epochs=50) is True
+
+
+def test_load_sweep_config_yaml_and_validation() -> None:
+    """Verify both SMART and uPDEt runners load tracked sweep_config.yaml and reject invalid keys."""
+    from scripts.training.runners.smart.run_parametric_study_temporal import (
+        load_sweep_config as load_smart_sweep_config,
+    )
+    from scripts.training.runners.updet.run_parametric_study_temporal import (
+        load_sweep_config as load_updet_sweep_config,
+    )
+
+    repo_root = Path(__file__).resolve().parents[1]
+    smart_yaml = (
+        repo_root / "scripts" / "training" / "runners" / "smart" / "config" / "sweep_config.yaml"
+    )
+    updet_yaml = (
+        repo_root / "scripts" / "training" / "runners" / "updet" / "config" / "sweep_config.yaml"
+    )
+
+    s_name, s_combos, s_params = load_smart_sweep_config(smart_yaml)
+    assert s_name == "smart_capacity_sweep"
+    assert isinstance(s_combos, list) and len(s_combos) > 0
+    assert s_params["epochs"] == 250
+
+    u_name, u_combos, u_params = load_updet_sweep_config(updet_yaml)
+    assert u_name == "uPDEt_BatchSize_Exp"
+    assert u_combos == [
+        {"batch_size": 32},
+        {"batch_size": 16},
+        {"batch_size": 8},
+        {"batch_size": 1},
+    ]
+    assert u_params["optimizer"] == "lion"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # Missing required hyperparameters must raise ValueError (no hidden defaults)
+        incomplete_path = Path(tmpdir) / "incomplete_sweep.json"
+        incomplete_path.write_text(
+            json.dumps(
+                {
+                    "experiment_name": "incomplete_test",
+                    "custom_combinations": [{"batch_size": 4}],
+                    "static_parameters": {"epochs": 10},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Missing required hyperparameters"):
+            load_updet_sweep_config(incomplete_path)
+
+        # Complete JSON config loads cleanly
+        full_static = dict(u_params)
+        full_static["epochs"] = 10
+        json_path = Path(tmpdir) / "custom_sweep.json"
+        json_path.write_text(
+            json.dumps(
+                {
+                    "experiment_name": "json_test",
+                    "custom_combinations": [{"batch_size": 4}, {"batch_size": 8}],
+                    "static_parameters": full_static,
+                }
+            ),
+            encoding="utf-8",
+        )
+        j_name, j_combos, j_params = load_updet_sweep_config(json_path)
+        assert j_name == "json_test"
+        assert j_combos == [{"batch_size": 4}, {"batch_size": 8}]
+        assert j_params["epochs"] == 10
+
+        bad_path = Path(tmpdir) / "bad_sweep.json"
+        bad_path.write_text(
+            json.dumps({"static_parameters": {"nonexistent_param": 123}}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Unknown hyperparameter keys"):
+            load_updet_sweep_config(bad_path)
+
 

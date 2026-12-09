@@ -1,5 +1,15 @@
 """Surrogate evaluation and scientific benchmarking subsystem."""
 
+from src.evaluation import (
+    denormalizer,
+    exporters,
+    interfaces,
+    metrics,
+    profiler,
+    runner,
+    training_history,
+    validators,
+)
 from src.evaluation.denormalizer import StatisticalDenormalizer
 from src.evaluation.engine import EvaluationEngine
 from src.evaluation.exporters import (
@@ -23,6 +33,15 @@ from src.evaluation.training_history import TrainingTelemetryAnalyzer
 from src.evaluation.validators import DiePenetrationValidator
 
 __all__ = [
+    # Role Submodules (IDE-discoverable namespaces)
+    "denormalizer",
+    "exporters",
+    "interfaces",
+    "metrics",
+    "profiler",
+    "runner",
+    "training_history",
+    "validators",
     # Interfaces
     "InferenceRunner",
     "Denormalizer",

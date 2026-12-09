@@ -5,6 +5,16 @@ neural operator optimization, batch preparation, model wrapping, and real-time
 execution telemetry.
 """
 
+from src.training import (
+    batch_loaders,
+    checkpoints,
+    contracts,
+    interfaces,
+    loggers,
+    losses,
+    optimizers,
+    wrappers,
+)
 from src.training.batch_loaders import (
     DieDatasetSurfVolBatchLoader,
     StandardBatchLoader,
@@ -46,6 +56,15 @@ from src.training.wrappers.smart_wrapper import SMARTModelWrapper
 from src.training.wrappers.updet_wrapper import UPDEtModelWrapper
 
 __all__ = [
+    # Role Submodules (IDE-discoverable namespaces)
+    "batch_loaders",
+    "checkpoints",
+    "contracts",
+    "interfaces",
+    "loggers",
+    "losses",
+    "optimizers",
+    "wrappers",
     # Batch Contracts
     "SurfVolBatch",
     # Interfaces

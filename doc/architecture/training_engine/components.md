@@ -1,0 +1,112 @@
+# `TrainingEngine` — Injectable Components Catalog
+
+Quick reference for every strategy accepted by [`TrainingEngine.__init__`](../../../src/training/engine.py).  
+For architectural overview and UML diagrams, see [architecture.md](./architecture.md).  
+For subsystem deep-dives, see [model_wrappers/](./model_wrappers/SMARTModelWrapper.md) ([UPDEtModelWrapper.md](./model_wrappers/UPDEtModelWrapper.md)), [SurfVolBatchLoader.md](./batch_loaders/SurfVolBatchLoader.md), and [OptimizerController.md](./optimizers/OptimizerController.md).
+
+```python
+from src.training import (
+    TrainingEngine,
+    wrappers,
+    batch_loaders,
+    losses,
+    optimizers,
+    checkpoints,
+    loggers,
+)
+```
+
+---
+
+## Available Implementations (Synced from `src/training/`)
+
+<!-- BEGIN AUTO-GENERATED COMPONENT CATALOG -->
+<!-- Auto-generated from `src/` via `python scripts/generate_component_docs.py --write`. Do not edit manually. -->
+
+| Role / Interface | Implementation | Submodule | Signature | Summary |
+| :--- | :--- | :--- | :--- | :--- |
+| `ModelWrapper` | [`SMARTModelWrapper`](../../../src/training/wrappers/smart_wrapper.py) | `src.training.wrappers` | `(config=None)` | Dataset-agnostic wrapper encapsulating the SMART surrogate architecture. |
+| `ModelWrapper` | [`UPDEtModelWrapper`](../../../src/training/wrappers/updet_wrapper.py) | `src.training.wrappers` | `(config=None, model_cls=None)` | Dataset-agnostic wrapper encapsulating uPDEt-KNN (PointCloudModel). |
+| `BatchLoader` | [`DieDatasetSurfVolBatchLoader`](../../../src/training/batch_loaders.py) | `src.training.batch_loaders` | `(train_samples=None, val_samples=None, test_samples=None, batch_size=32, stats=None, min_pos=None, max_pos=None, surface_channels=2, num_workers=0, pin_memory=False, drop_last=False)` | Concrete ``SurfVolBatchLoader`` for the 2D elastoplastic die-forging dataset. |
+| `BatchLoader` | [`StandardBatchLoader`](../../../src/training/batch_loaders.py) | `src.training.batch_loaders` | `(train_samples=None, val_samples=None, test_samples=None, batch_size=32, stats=None, num_workers=0, pin_memory=False, drop_last=False)` | BatchLoader for grid-based neural operators (e.g., FNO, UNet). |
+| `LossEngine` | [`CompositePhysicsLossEngine`](../../../src/training/losses.py) | `src.training.losses` | `(lambda_contact=0.1, eps=1e-07)` | Combines relative L2 empirical loss with physical boundary contact penalties. |
+| `LossEngine` | [`MSELossEngine`](../../../src/training/losses.py) | `src.training.losses` | `()` | Calculates standard Mean Squared Error (MSE) loss across target fields. |
+| `LossEngine` | [`RelativeL2LossEngine`](../../../src/training/losses.py) | `src.training.losses` | `(eps=1e-07)` | Calculates relative Frobenius L2 loss across predicted physical fields. |
+| `Optimizer` | [`Lion`](../../../src/training/optimizers.py) | `src.training.optimizers` | `(params, lr=0.0001, betas=(0.9, 0.99), weight_decay=0.0)` | Lion Optimizer (EvoLved Sign Momentum). |
+| `Optimizer` | [`OptimizerController`](../../../src/training/optimizers.py) | `src.training.optimizers` | `(optimizer, scheduler=None, kill_switch=None, parameters=None, use_amp=False, scaler=None)` | Bridge Abstraction managing parameter updates, schedules, and health strategies. |
+| `Optimizer` | [`OptimizerFactory`](../../../src/training/optimizers.py) | `src.training.optimizers` | `.create(optimizer_type, model_parameters, lr=0.0001, weight_decay=0.0001, scheduler_type='cosine', epochs=100, min_lr=1e-06, use_amp=False, kill_switch=None, warmup_ratio=0.1, **kwargs)` | Creational factory responsible for instantiating concrete PyTorch optimizers, configuring learning rate schedule strategies, and assembli... |
+| `KillSwitch` | [`CompositeKillSwitch`](../../../src/training/optimizers.py) | `src.training.optimizers` | `(kill_switches)` | Composite safety strategy evaluating multiple KillSwitch strategies sequentially. |
+| `KillSwitch` | [`ConvergenceRateKillSwitch`](../../../src/training/optimizers.py) | `src.training.optimizers` | `(window_size=12, min_rate=0.002, patience=3, min_epochs=0, eps=1e-12)` | Stopping strategy monitoring log-loss fractional decay rate over a rolling window. |
+| `KillSwitch` | [`EarlyStoppingKillSwitch`](../../../src/training/optimizers.py) | `src.training.optimizers` | `(patience=10, min_delta=0.0001, mode='min', min_epochs=0)` | Health & safety strategy monitoring validation metric improvement across a patience window. |
+| `KillSwitch` | [`NaNOrDivergenceKillSwitch`](../../../src/training/optimizers.py) | `src.training.optimizers` | `(max_loss=1000000.0, max_grad_norm=1000000.0)` | Health & safety strategy detecting NaN/Inf values and loss or gradient explosions. |
+| `CheckpointHandler` | [`TorchCheckpointHandler`](../../../src/training/checkpoints.py) | `src.training.checkpoints` | `(checkpoint_dir, keep_last_n=3)` | Manages atomic checkpoint saving, best model tracking, and checkpoint pruning. |
+| `TelemetryLogger` | [`CliProgressMonitor`](../../../src/training/loggers.py) | `src.training.loggers` | `(batch_size=1, bar_length=25)` | Real-time terminal monitor providing percentage progress, throughput, and dual ETA. |
+| `TelemetryLogger` | [`CompositeTelemetryLogger`](../../../src/training/loggers.py) | `src.training.loggers` | `(loggers)` | Composite observer broadcasting telemetry events to multiple child loggers. |
+| `TelemetryLogger` | [`JsonMetricsLogger`](../../../src/training/loggers.py) | `src.training.loggers` | `(log_file)` | Persists metrics as JSON Lines (JSONL) records to a file for persistent logging. |
+
+<!-- END AUTO-GENERATED COMPONENT CATALOG -->
+
+---
+
+## Batch Contract Compatibility
+
+`TrainingEngine` validates `issubclass(batch_loader.BATCH_TYPE, model_wrapper.EXPECTED_BATCH_TYPE)` at construction time and fails fast with a `TypeError` on mismatch:
+
+| `BatchLoader` | Produces (`BATCH_TYPE`) | Compatible `ModelWrapper`s |
+| :--- | :--- | :--- |
+| `DieDatasetSurfVolBatchLoader` | [`SurfVolBatch`](../../../src/training/contracts.py) | `SMARTModelWrapper`, `UPDEtModelWrapper` |
+| `StandardBatchLoader` | `dict` | Custom dict-based wrappers |
+
+---
+
+## Copy-Paste Wiring Example
+
+```python
+from pathlib import Path
+import torch
+from src.training import (
+    TrainingEngine,
+    batch_loaders,
+    checkpoints,
+    loggers,
+    losses,
+    optimizers,
+    wrappers,
+)
+
+loader = batch_loaders.DieDatasetSurfVolBatchLoader(
+    train_samples=train_samples,
+    val_samples=val_samples,
+    batch_size=16,
+    stats=stats,
+)
+model = wrappers.UPDEtModelWrapper(
+    config={"dim": [256], "num_layers": [4], "num_heads": [8], "ball_size": [128], "strides": []}
+)
+kill_switch = optimizers.CompositeKillSwitch([
+    optimizers.NaNOrDivergenceKillSwitch(),
+    optimizers.ConvergenceRateKillSwitch(window_size=12, min_rate=0.002, patience=3, min_epochs=35),
+])
+opt = optimizers.OptimizerFactory.create(
+    optimizer_type="lion",
+    model_parameters=model.parameters(),
+    lr=1e-4,
+    min_lr=1e-6,
+    scheduler_type="warmup_cosine",
+    epochs=300,
+    kill_switch=kill_switch,
+)
+
+engine = TrainingEngine(
+    model_wrapper=model,
+    batch_loader=loader,
+    loss_engine=losses.RelativeL2LossEngine(),
+    optimizer=opt,
+    checkpointer=checkpoints.TorchCheckpointHandler(checkpoint_dir=Path("models/demo")),
+    logger=loggers.CompositeTelemetryLogger([
+        loggers.CliProgressMonitor(batch_size=16),
+        loggers.JsonMetricsLogger(log_file=Path("models/demo/training_metrics.jsonl")),
+    ]),
+)
+summary = engine.train(epochs=300, device=torch.device("cuda"))
+```

@@ -1,0 +1,55 @@
+# Standard parametric study configuration for SMART temporal surrogate.
+#
+# Usage:
+#   python scripts/training/runners/smart/run_parametric_study_temporal.py \
+#       --config scripts/training/runners/smart/config/sweep_config.yaml --dry_run
+#
+# Tip: Any other *.yaml / *.yml file created inside scripts/training/runners/*/config/ is
+# automatically ignored by .gitignore for ad-hoc tower/cluster experiments.
+
+experiment_name: smart_capacity_sweep
+
+# Explicit list of per-run hyperparameter overrides (set to null for a single run).
+custom_combinations:
+  - {latent_dim: 128, num_blocks: 3}
+  - {latent_dim: 128, num_blocks: 5}
+  - {latent_dim: 128, num_blocks: 7}
+  - {latent_dim: 128, num_blocks: 9}
+  - {latent_dim: 256, num_blocks: 3}
+  - {latent_dim: 256, num_blocks: 5}
+  - {latent_dim: 256, num_blocks: 7}
+  - {latent_dim: 256, num_blocks: 8}
+
+# Fixed hyperparameters shared by all runs in this sweep.
+static_parameters:
+  # Problem formulation channels
+  spatial_dim: 2
+  surface_channels: 2
+  volume_channels: 2
+  parameter_channels: 1
+
+  # Architecture hyperparameters
+  latent_geo_points: 64
+  subsampled_points: 101
+  num_heads: 8
+  pos_scale_factor: 1000.0
+  dropout: 0.0
+
+  # Optimization & training
+  epochs: 250
+  batch_size: 32
+  lr: 1.0e-4
+  weight_decay: 1.0e-4
+  scheduler: cosine
+
+  # Stopping strategy (mutually exclusive: early_stopping_patience OR convergence_window)
+  early_stopping_patience: null
+  early_stopping_min_delta: 1.0e-4
+  convergence_window: null
+  convergence_min_rate: 0.002
+  convergence_patience: 3
+  stopping_min_epochs: 0
+
+  max_grad_norm: 1.0
+  use_amp: true
+  seed: 42

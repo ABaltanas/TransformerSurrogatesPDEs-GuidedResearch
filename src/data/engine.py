@@ -31,16 +31,28 @@ class DatasetEngine:
         ----------
         importer : FormatImporter
             Strategy for loading raw simulation files into memory.
+            Built-in options (``src.data.importers``): ``MatlabImporter``.
         cleaner : PhysicalSetup
             Strategy for cleaning, coordinate alignment, and tensor structuring.
+            Built-in options (``src.data.setups``): ``PlasticitySetup``.
         splitter : DatasetSplitter
             Component for partitioning into train, val, and test subsets.
+            Built-in options (``src.data.splitter``): ``DatasetSplitter``.
         normalizer : DatasetNormalizer
             Component for calculating zero-leakage statistical moments.
+            Built-in options (``src.data.normalizer``): ``DatasetNormalizer``.
         exporter : FormatExporter
             Strategy for writing formatted archives and metadata to disk.
+            Built-in options (``src.data.exporters``): ``NpzExporter``.
         modeler : Optional[DatasetModeler], optional
             Strategy or composite chain for task-specific dataset formulation.
+            Built-in options (``src.data.modelers``):
+            ``TemporalTrajectoryModeler``, ``ConsiderOnlyFinalStepModeler``,
+            ``CompositeModeler``.
+
+        See Also
+        --------
+        doc/architecture/data_engine/components.md : Full catalog of injectable strategies.
         """
         self.importer = importer
         self.cleaner = cleaner

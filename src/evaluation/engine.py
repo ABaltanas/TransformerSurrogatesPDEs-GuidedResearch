@@ -29,18 +29,31 @@ class EvaluationEngine:
     ----------
     runner : InferenceRunner
         Batch prediction executor.
+        Built-in options (``src.evaluation.runner``): ``BatchedInferenceRunner``.
     denormalizer : Denormalizer
         Statistical rescaling strategy.
+        Built-in options (``src.evaluation.denormalizer``): ``StatisticalDenormalizer``.
     metrics_calc : PhysicalMetricsCalculator
         Scientific PDE error metrics calculator.
+        Built-in options (``src.evaluation.metrics``): ``PlasticityMetricsCalculator``.
     validator : FeasibilityValidator
         Physical boundary condition constraint validator.
+        Built-in options (``src.evaluation.validators``): ``DiePenetrationValidator``.
     profiler : BenchmarkProfiler
         Inference latency, memory, and throughput profiler.
+        Built-in options (``src.evaluation.profiler``): ``HardwareProfiler``.
     exporter : ReportExporter
         Report and artifact generation strategy.
+        Built-in options (``src.evaluation.exporters``):
+        ``MarkdownReportExporter``, ``JsonReportExporter``, ``CompositeReportExporter``.
     training_analyzer : Optional[TrainingHistoryAnalyzer], default=None
         Training telemetry parser, convergence KPI calculator, and plotter.
+        Built-in options (``src.evaluation.training_history``):
+        ``TrainingTelemetryAnalyzer`` (used by default when None).
+
+    See Also
+    --------
+    doc/architecture/evaluation_engine/components.md : Full catalog of injectable strategies.
     """
 
     def __init__(

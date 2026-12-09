@@ -1,9 +1,9 @@
 # ==============================================================================
 # Guided Research: Neural Operators & Transformer Surrogates for Plasticity
-# Dependencies for scripts/training/smart/train_smart_final_step.py and the core pipeline
+# Dependencies for scripts/training/runners/smart/train_smart_final_step.py and the core pipeline
 # ==============================================================================
 
-# Core Training Dependencies (Required by scripts/training/smart/train_smart_final_step.py)
+# Core Training Dependencies (Required by scripts/training/runners/smart/train_smart_final_step.py)
 numpy>=1.24.0
 torch>=2.0.0
 einops>=0.7.0
@@ -12,6 +12,7 @@ einops>=0.7.0
 scipy>=1.10.0
 matplotlib>=3.7.0
 h5py>=3.8.0
+pyyaml>=6.0
 
 # Development, Testing & Code Quality
 pytest>=7.0.0

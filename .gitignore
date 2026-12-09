@@ -75,10 +75,15 @@ slurm-*.err
 htmlcov/
 
 # Local refactoring & implementation planning drafts
-/doc/arquitecture/planningImplementations/
+/doc/architecture/planningImplementations/
 
 # Machine-specific agent skills (contains local IPs/SSH paths)
 /.agents/skills/syncResultsFolder/
+
+# Ad-hoc local sweep YAML configs (keep tracked config/sweep_config.yaml templates)
+/scripts/training/**/*.yaml
+/scripts/training/**/*.yml
+!/scripts/training/**/config/sweep_config.yaml
 
 # IDE / OS specific files
 .vscode/
