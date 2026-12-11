@@ -47,6 +47,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[4]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from scripts.training.runners.cli_helpers import (
+    OPTIONAL_DYNAMIC_AND_SAFEGUARD_KEYS,
+    append_dynamic_and_safeguard_cli_args,
+    format_dynamic_and_safeguard_audit_lines,
+    validate_dynamic_and_safeguard_config,
+)
+
 
 # ==============================================================================
 # SWEEP CONFIGURATION SCHEMA & LOADER
@@ -56,7 +63,7 @@ LIST_VALUED_PARAMS: FrozenSet[str] = frozenset(
     {"dim", "num_layers", "num_heads", "ball_size", "strides"}
 )
 
-VALID_PARAMETER_KEYS: FrozenSet[str] = frozenset(
+REQUIRED_PARAMETER_KEYS: FrozenSet[str] = frozenset(
     {
         "spatial_dim",
         "in_channels",
@@ -94,6 +101,12 @@ VALID_PARAMETER_KEYS: FrozenSet[str] = frozenset(
         "max_grad_norm",
         "seed",
     }
+)
+
+OPTIONAL_PARAMETER_KEYS: FrozenSet[str] = OPTIONAL_DYNAMIC_AND_SAFEGUARD_KEYS
+
+VALID_PARAMETER_KEYS: FrozenSet[str] = (
+    REQUIRED_PARAMETER_KEYS | OPTIONAL_PARAMETER_KEYS
 )
 
 
@@ -195,11 +208,11 @@ def load_sweep_config(
                     f"Unknown keys in custom_combinations[{idx}]: {sorted(unknown_combo_keys)}."
                 )
 
-    # Enforce explicit definition of every hyperparameter (no hidden defaults)
+    # Enforce explicit definition of every required hyperparameter (no hidden defaults)
     runs_to_check = custom_combinations if custom_combinations else [{}]
     for idx, combo in enumerate(runs_to_check):
         provided_keys = set(static_parameters_config.keys()) | set(combo.keys())
-        missing_keys = VALID_PARAMETER_KEYS - provided_keys
+        missing_keys = REQUIRED_PARAMETER_KEYS - provided_keys
         if missing_keys:
             scope = f"custom_combinations[{idx}] + static_parameters" if custom_combinations else "static_parameters"
             raise ValueError(
@@ -542,6 +555,8 @@ def validate_updet_run_config(run_config: Dict[str, Any]) -> None:
             f"stopping_min_epochs must be >= 0, got {run_config.get('stopping_min_epochs')}."
         )
 
+    validate_dynamic_and_safeguard_config(run_config)
+
 
 def generate_run_slug(swept_keys: List[str], run_config: Dict[str, Any]) -> str:
     """Construct a meaningful folder name derived exclusively from swept parameter values.
@@ -688,6 +703,7 @@ def write_parametros_txt(
     lines.append(f"  min_lr:                       {run_config.get('min_lr')}")
     lines.append(f"  weight_decay:                 {run_config.get('weight_decay')}")
     lines.append(f"  scheduler:                    {run_config.get('scheduler')}")
+    lines.extend(format_dynamic_and_safeguard_audit_lines(run_config))
     lines.append(f"  early_stopping_patience:      {run_config.get('early_stopping_patience')}")
     lines.append(f"  early_stopping_min_delta:     {run_config.get('early_stopping_min_delta', 1e-4)}")
     lines.append(f"  convergence_window:           {run_config.get('convergence_window')}")
@@ -822,6 +838,8 @@ def build_train_command(
         or run_config.get("convergence_window") is not None
     ) and run_config.get("stopping_min_epochs", 0) > 0:
         cmd.extend(["--stopping-min-epochs", str(run_config["stopping_min_epochs"])])
+
+    append_dynamic_and_safeguard_cli_args(cmd, run_config)
 
     if not run_config.get("rotate", True):
         cmd.append("--no_rotate")
