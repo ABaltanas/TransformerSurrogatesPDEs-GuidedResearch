@@ -609,3 +609,110 @@ def test_load_sweep_config_yaml_and_validation() -> None:
             load_updet_sweep_config(bad_path)
 
 
+def test_parametric_dynamic_scheduler_and_safeguard_cli_forwarding() -> None:
+    """Verify dynamic scheduler and safeguard sweep keys validate and forward to CLI."""
+    from scripts.training.runners.smart.run_parametric_study_temporal import (
+        build_train_command as build_smart_cmd,
+        validate_smart_run_config,
+    )
+    from scripts.training.runners.updet.run_parametric_study_temporal import (
+        build_train_command as build_updet_cmd,
+        validate_updet_run_config,
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        models_dir = Path(tmpdir) / "run_dyn"
+        models_dir.mkdir(parents=True)
+
+        updet_cfg = {
+            "data_dir": Path("data/processed/ds_plasticity_temporal"),
+            "models_dir": models_dir,
+            "results_dir": Path("results/TrainingAnalysis"),
+            "epochs": 300,
+            "batch_size": 16,
+            "optimizer": "lion",
+            "lr": 1e-4,
+            "min_lr": 1e-6,
+            "weight_decay": 1e-4,
+            "scheduler": "warmup_dynamic",
+            "warmup_epochs": 30,
+            "powerlaw_horizon": 20,
+            "powerlaw_min_gain": 5.0,
+            "powerlaw_consecutive": 3,
+            "powerlaw_min_shelf": 15,
+            "powerlaw_max_window": 45,
+            "powerlaw_skip": 2,
+            "lr_decay_factor": 0.5,
+            "stop_below_min_lr": True,
+            "safeguard_mode": "val_and_train",
+            "safeguard_val_median_factor": 2.0,
+            "safeguard_val_best_factor": 2.5,
+            "safeguard_train_median_factor": 1.5,
+            "safeguard_max_rollbacks": 5,
+            "safeguard_restore_source": "best",
+            "early_stopping_patience": None,
+            "convergence_window": None,
+            "max_grad_norm": 1.0,
+            "cond_dim": 1,
+            "dim": [64, 128],
+            "num_layers": [2, 2],
+            "num_heads": [4, 8],
+            "ball_size": [32, 32],
+            "strides": [4],
+            "device": "cpu",
+            "seed": 42,
+        }
+        cmd_u = build_updet_cmd(updet_cfg, python_executable="python")
+        assert cmd_u[cmd_u.index("--scheduler") + 1] == "warmup_dynamic"
+        assert cmd_u[cmd_u.index("--warmup-epochs") + 1] == "30"
+        assert cmd_u[cmd_u.index("--powerlaw-max-window") + 1] == "45"
+        assert "--stop-below-min-lr" in cmd_u
+        assert cmd_u[cmd_u.index("--safeguard-mode") + 1] == "val_and_train"
+        assert cmd_u[cmd_u.index("--safeguard-restore-source") + 1] == "best"
+
+        smart_cfg = {
+            "data_dir": Path("data/processed/ds_plasticity_temporal"),
+            "models_dir": models_dir,
+            "results_dir": Path("results/TrainingAnalysis"),
+            "epochs": 200,
+            "batch_size": 16,
+            "optimizer": "lion",
+            "lr": 1e-4,
+            "min_lr": 1e-6,
+            "weight_decay": 1e-4,
+            "scheduler": "warmup_dynamic",
+            "warmup_epochs": 20,
+            "stop_below_min_lr": True,
+            "safeguard_mode": "none",
+            "early_stopping_patience": None,
+            "convergence_window": None,
+            "max_grad_norm": 1.0,
+            "parameter_channels": 1,
+            "latent_dim": 128,
+            "latent_geo_points": 64,
+            "subsampled_points": 101,
+            "num_blocks": 3,
+            "num_heads": 8,
+            "pos_scale_factor": 1000.0,
+            "dropout": 0.0,
+            "use_amp": False,
+            "device": "cpu",
+            "seed": 42,
+        }
+        cmd_s = build_smart_cmd(smart_cfg, python_executable="python")
+        assert cmd_s[cmd_s.index("--scheduler") + 1] == "warmup_dynamic"
+        assert cmd_s[cmd_s.index("--warmup-epochs") + 1] == "20"
+        assert "--stop-below-min-lr" in cmd_s
+        assert "--safeguard-mode" not in cmd_s
+
+        # Invalid dynamic/safeguard bounds must fail fast
+        with pytest.raises(ValueError, match="Unsupported safeguard_mode"):
+            validate_updet_run_config({**updet_cfg, "safeguard_mode": "invalid"})
+        with pytest.raises(ValueError, match="powerlaw_max_window"):
+            validate_smart_run_config(
+                {"powerlaw_min_shelf": 15, "powerlaw_max_window": 10}
+            )
+        with pytest.raises(ValueError, match="lr_decay_factor"):
+            validate_smart_run_config({"lr_decay_factor": 1.5})
+
+
