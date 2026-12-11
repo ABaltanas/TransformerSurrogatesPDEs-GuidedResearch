@@ -19,7 +19,7 @@
 | :--- | :--- | :--- |
 | **Model Wrappers** | [SMARTModelWrapper.md](./model_wrappers/SMARTModelWrapper.md) · [UPDEtModelWrapper.md](./model_wrappers/UPDEtModelWrapper.md) | Adapter (`EXPECTED_BATCH_TYPE = SurfVolBatch`) |
 | **Batch Loaders** | [SurfVolBatchLoader.md](./batch_loaders/SurfVolBatchLoader.md) | Bidirectional Template Method (`_extract_surf_vol` $\leftrightarrow$ `_reconstruct_surf_vol`) |
-| **Optimization & Safety** | [OptimizerController.md](./optimizers/OptimizerController.md) | Factory + Bridge (`AdamW` / `Lion`) + Strategy (`LRScheduler`, `KillSwitch`) |
+| **Optimization & Safety** | [OptimizerController.md](./optimizers/OptimizerController.md) | Factory + Bridge (`AdamW` / `Lion`) + Strategy/Composite (`DynamicLRScheduler` + `LRReductionTrigger`, `KillSwitch`, opt-in `RollbackWeightSafeguard` + `SafeguardPolicy`) |
 
 ---
 
@@ -52,8 +52,9 @@ Defines what "wrong" means for the task: it turns the gap between prediction and
 Controls how the weights are updated after each batch, how the learning rate evolves over the epochs, and when a run should be stopped.
 - **Responsibilities:**
   - On every batch, zero the gradients, backpropagate the loss, clip the gradient norm, and apply the weight update.
-  - At the end of every epoch, step the learning rate scheduler and report the current learning rate.
-  - Run the optional `KillSwitch` health checks (per batch and per epoch), raise `StopIteration` to end training cleanly when they fire, and expose the optimizer, scheduler, and kill-switch states so they can be checkpointed.
+  - At the end of every epoch, step the learning rate scheduler (including `DynamicLRScheduler` with composable `LRReductionTrigger` strategies such as `PowerLawGainTrigger`) and report the current learning rate.
+  - Run the optional `KillSwitch` health checks (per batch and per epoch, including `MinLRKillSwitch`), raise `StopIteration` to end training cleanly when they fire, and expose the optimizer, scheduler, and kill-switch states so they can be checkpointed.
+  - Optionally cooperate with an injected `RollbackWeightSafeguard` (pure opt-in DI via `TrainingEngine(..., safeguard=...)`) to purge corrupted optimizer momentum buffers, restore `best_model.pt`/`latest.pt`, lower the learning rate, and reset the scheduler shelf on mid-epoch or epoch-level explosions.
 
 ### 5. `CheckpointHandler` (`checkpointer`) — Model & States $\rightarrow$ `.pt` Files
 Persists training progress to disk so long runs can be resumed after an interruption and the best-performing model is always kept.
