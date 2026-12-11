@@ -13,6 +13,8 @@ from src.training import (
     loggers,
     losses,
     optimizers,
+    safeguards,
+    schedulers,
     wrappers,
 )
 from src.training.batch_loaders import (
@@ -28,8 +30,10 @@ from src.training.interfaces import (
     CheckpointHandler,
     KillSwitch,
     LossEngine,
+    LRReductionTrigger,
     ModelWrapper,
     Optimizer,
+    SafeguardPolicy,
     TelemetryLogger,
 )
 from src.training.loggers import (
@@ -47,10 +51,25 @@ from src.training.optimizers import (
     ConvergenceRateKillSwitch,
     EarlyStoppingKillSwitch,
     Lion,
+    MinLRKillSwitch,
     NaNOrDivergenceKillSwitch,
     OptimizerController,
     OptimizerFactory,
     StandardOptimizer,
+)
+from src.training.safeguards import (
+    CompositeSafeguardPolicy,
+    NumericalDivergencePolicy,
+    RollbackWeightSafeguard,
+    TrainSpikeSafeguardPolicy,
+    ValSpikeSafeguardPolicy,
+)
+from src.training.schedulers import (
+    CompositeLRReductionTrigger,
+    DynamicLRScheduler,
+    OLSConvergenceTrigger,
+    PlateauMetricTrigger,
+    PowerLawGainTrigger,
 )
 from src.training.wrappers.smart_wrapper import SMARTModelWrapper
 from src.training.wrappers.updet_wrapper import UPDEtModelWrapper
@@ -64,6 +83,8 @@ __all__ = [
     "loggers",
     "losses",
     "optimizers",
+    "safeguards",
+    "schedulers",
     "wrappers",
     # Batch Contracts
     "SurfVolBatch",
@@ -73,6 +94,8 @@ __all__ = [
     "LossEngine",
     "Optimizer",
     "KillSwitch",
+    "LRReductionTrigger",
+    "SafeguardPolicy",
     "CheckpointHandler",
     "TelemetryLogger",
     # Concrete & Abstract Loaders
@@ -94,7 +117,20 @@ __all__ = [
     "NaNOrDivergenceKillSwitch",
     "EarlyStoppingKillSwitch",
     "ConvergenceRateKillSwitch",
+    "MinLRKillSwitch",
     "CompositeKillSwitch",
+    # Dynamic LR Schedulers & Triggers
+    "DynamicLRScheduler",
+    "PowerLawGainTrigger",
+    "PlateauMetricTrigger",
+    "OLSConvergenceTrigger",
+    "CompositeLRReductionTrigger",
+    # Anti-Explosion Safeguards & Policies
+    "RollbackWeightSafeguard",
+    "NumericalDivergencePolicy",
+    "ValSpikeSafeguardPolicy",
+    "TrainSpikeSafeguardPolicy",
+    "CompositeSafeguardPolicy",
     # Checkpointing
     "TorchCheckpointHandler",
     # Telemetry

@@ -1,7 +1,7 @@
 """Optimization and learning rate schedule managers utilizing Bridge and Strategy patterns."""
 
 import math
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 from torch.optim import AdamW, Optimizer as TorchOptimizer
@@ -13,7 +13,8 @@ from torch.optim.lr_scheduler import (
     SequentialLR,
 )
 
-from src.training.interfaces import KillSwitch, Optimizer
+from src.training.interfaces import KillSwitch, LRReductionTrigger, Optimizer
+from src.training.schedulers import DynamicLRScheduler, PowerLawGainTrigger
 
 
 class Lion(TorchOptimizer):
@@ -407,6 +408,64 @@ class ConvergenceRateKillSwitch(KillSwitch):
             self.last_decay_rate = state["last_decay_rate"]
 
 
+class MinLRKillSwitch(KillSwitch):
+    """Stopping strategy halting training when the active LR drops below ``min_lr``.
+
+    Intended to pair with ``DynamicLRScheduler`` (which disables its internal LR clamp
+    when ``MinLRKillSwitch`` is present) so that a reduction strictly below ``min_lr``
+    triggers a clean ``StopIteration`` exit after the final shelf finishes.
+
+    Parameters
+    ----------
+    min_lr : float, default=1e-6
+        Minimum learning rate threshold below which training stops (must be >= 0.0).
+    lr_getter : Optional[Callable[[], float]], default=None
+        Optional zero-argument callable returning the active learning rate.
+        Automatically bound by ``OptimizerController.__init__`` if left as ``None``.
+    """
+
+    def __init__(
+        self,
+        min_lr: float = 1e-6,
+        lr_getter: Optional[Callable[[], float]] = None,
+    ) -> None:
+        if min_lr < 0.0:
+            raise ValueError(f"min_lr must be >= 0.0, got {min_lr}")
+        self.min_lr: float = float(min_lr)
+        self._lr_getter: Optional[Callable[[], float]] = lr_getter
+
+    def bind_lr_getter(self, lr_getter: Callable[[], float]) -> None:
+        """Bind a callable returning the active learning rate."""
+        self._lr_getter = lr_getter
+
+    def check_step(self, loss_val: float, grad_norm: float) -> bool:
+        """Step check: minimum learning rate is evaluated at epoch boundaries."""
+        del loss_val, grad_norm
+        return False
+
+    def check_epoch(self, metric_val: Optional[float]) -> bool:
+        """Raise ``StopIteration`` if the active learning rate fell below ``min_lr``."""
+        del metric_val
+        if self._lr_getter is None:
+            return False
+        current_lr = float(self._lr_getter())
+        if self.min_lr > 0.0 and current_lr < self.min_lr * (1.0 - 1e-9):
+            raise StopIteration(
+                f"MinLR stopping triggered by KillSwitch: active LR {current_lr:.4e} "
+                f"dropped below min_lr {self.min_lr:.4e}."
+            )
+        return False
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return serializable configuration snapshot for checkpoint persistence."""
+        return {"min_lr": self.min_lr}
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        """Restore configuration snapshot from a checkpoint payload."""
+        if "min_lr" in state:
+            self.min_lr = float(state["min_lr"])
+
+
 class CompositeKillSwitch(KillSwitch):
     """Composite safety strategy evaluating multiple KillSwitch strategies sequentially.
 
@@ -418,6 +477,12 @@ class CompositeKillSwitch(KillSwitch):
 
     def __init__(self, kill_switches: Sequence[KillSwitch]) -> None:
         self.kill_switches = list(kill_switches)
+
+    def bind_lr_getter(self, lr_getter: Callable[[], float]) -> None:
+        """Forward LR getter binding to any child kill switch supporting it."""
+        for ks in self.kill_switches:
+            if hasattr(ks, "bind_lr_getter"):
+                ks.bind_lr_getter(lr_getter)
 
     def check_step(self, loss_val: float, grad_norm: float) -> bool:
         """Evaluate check_step across all registered kill switches."""
@@ -442,6 +507,17 @@ class CompositeKillSwitch(KillSwitch):
             for ks, child_state in zip(self.kill_switches, child_states):
                 if isinstance(child_state, dict):
                     ks.load_state_dict(child_state)
+
+
+def _contains_min_lr_kill_switch(kill_switch: Optional[KillSwitch]) -> bool:
+    """Return True if ``kill_switch`` is or composes a ``MinLRKillSwitch``."""
+    if kill_switch is None:
+        return False
+    if isinstance(kill_switch, MinLRKillSwitch):
+        return True
+    if isinstance(kill_switch, CompositeKillSwitch):
+        return any(_contains_min_lr_kill_switch(ks) for ks in kill_switch.kill_switches)
+    return False
 
 
 class OptimizerController(Optimizer):
@@ -488,6 +564,9 @@ class OptimizerController(Optimizer):
             self.scaler = torch.amp.GradScaler("cuda", enabled=torch.cuda.is_available())
         else:
             self.scaler = None
+
+        if self.kill_switch is not None and hasattr(self.kill_switch, "bind_lr_getter"):
+            self.kill_switch.bind_lr_getter(self.get_learning_rate)
 
     # Backward-compatibility convenience delegates forwarded to OptimizerFactory
     @classmethod
@@ -554,13 +633,19 @@ class OptimizerController(Optimizer):
 
         return grad_norm
 
-    def epoch_step(self, metric: Optional[float] = None) -> float:
+    def epoch_step(
+        self,
+        metric: Optional[float] = None,
+        train_metric: Optional[float] = None,
+    ) -> float:
         """Step the learning rate scheduler and evaluate epoch health strategies.
 
         Parameters
         ----------
         metric : Optional[float], default=None
-            Validation metric for ReduceLROnPlateau or epoch health check.
+            Validation metric for adaptive schedulers or epoch health checks.
+        train_metric : Optional[float], default=None
+            Optional training loss forwarded to ``DynamicLRScheduler``.
 
         Returns
         -------
@@ -568,7 +653,9 @@ class OptimizerController(Optimizer):
             Updated active learning rate.
         """
         if self.scheduler is not None:
-            if isinstance(self.scheduler, ReduceLROnPlateau):
+            if isinstance(self.scheduler, DynamicLRScheduler):
+                self.scheduler.step(val_loss=metric, train_loss=train_metric)
+            elif isinstance(self.scheduler, ReduceLROnPlateau):
                 if metric is not None:
                     self.scheduler.step(metric)
             else:
@@ -659,6 +746,84 @@ class OptimizerController(Optimizer):
         ):
             self.kill_switch.load_state_dict(checkpoint["kill_switch_state_dict"])
 
+    def restore_optimizer_only(
+        self,
+        checkpoint: Dict[str, Any],
+        device: Optional[torch.device] = None,
+    ) -> None:
+        """Restore optimizer momentum and AMP scaler without overwriting scheduler state.
+
+        Used by ``RollbackWeightSafeguard`` to purge corrupted momentum buffers
+        (e.g., Lion ``exp_avg`` or AdamW moments) while allowing the safeguard to
+        apply a strictly lower learning rate and reset the scheduler shelf.
+
+        Parameters
+        ----------
+        checkpoint : Dict[str, Any]
+            Loaded checkpoint dictionary containing ``optimizer_state_dict``.
+        device : Optional[torch.device], default=None
+            Target hardware device for restored optimizer tensor buffers.
+        """
+        if (
+            "optimizer_state_dict" in checkpoint
+            and checkpoint["optimizer_state_dict"] is not None
+        ):
+            self._optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+            if device is not None:
+                self.to(device)
+
+        if (
+            "scaler_state_dict" in checkpoint
+            and checkpoint["scaler_state_dict"] is not None
+            and self.scaler is not None
+        ):
+            self.scaler.load_state_dict(checkpoint["scaler_state_dict"])
+
+    def apply_lr_override(
+        self,
+        new_lr: float,
+        reset_scheduler_shelf: bool = True,
+    ) -> float:
+        """Override active learning rate across all parameter groups and reset shelf.
+
+        Parameters
+        ----------
+        new_lr : float
+            Replacement learning rate (must be >= 0.0).
+        reset_scheduler_shelf : bool, default=True
+            If True and ``self.scheduler`` supports ``reset_shelf()``, clear the
+            current constant-LR shelf state after overriding LR.
+
+        Returns
+        -------
+        float
+            Active learning rate of the primary parameter group after override.
+        """
+        if new_lr < 0.0:
+            raise ValueError(f"new_lr must be >= 0.0, got {new_lr}")
+
+        old_lr = self.get_learning_rate()
+        target_lr = float(new_lr)
+        for group in self._optimizer.param_groups:
+            group["lr"] = target_lr
+
+        if self.scheduler is not None:
+            if (
+                isinstance(self.scheduler, DynamicLRScheduler)
+                and self.scheduler.warmup_scheduler is not None
+                and self.scheduler.epochs_completed < self.scheduler.warmup_epochs
+                and old_lr > 0.0
+            ):
+                scale = target_lr / old_lr
+                self.scheduler.warmup_scheduler.base_lrs = [
+                    float(base_lr) * scale
+                    for base_lr in self.scheduler.warmup_scheduler.base_lrs
+                ]
+            if reset_scheduler_shelf and hasattr(self.scheduler, "reset_shelf"):
+                self.scheduler.reset_shelf()
+
+        return self.get_learning_rate()
+
     def to(self, device: torch.device) -> None:
         """Move optimizer state tensors to the specified hardware device."""
         for state in self._optimizer.state.values():
@@ -682,6 +847,11 @@ class OptimizerFactory:
         epochs: int,
         min_lr: float,
         warmup_ratio: float = 0.1,
+        warmup_epochs: Optional[int] = None,
+        dynamic_trigger: Optional[LRReductionTrigger] = None,
+        lr_decay_factor: float = 0.5,
+        dynamic_cooldown: int = 0,
+        allow_below_min_lr: bool = False,
     ) -> Optional[Any]:
         """Construct learning rate scheduler strategy.
 
@@ -690,13 +860,29 @@ class OptimizerFactory:
         optimizer : TorchOptimizer
             Configured PyTorch optimizer instance.
         scheduler_type : Optional[str]
-            Scheduler type: 'cosine', 'plateau', 'warmup_cosine', or None.
+            Scheduler type: ``'cosine'``, ``'plateau'``, ``'warmup_cosine'``,
+            ``'warmup_dynamic'``, ``'dynamic'``, or ``None``.
         epochs : int
             Total training epochs.
         min_lr : float
             Minimum learning rate floor.
         warmup_ratio : float, default=0.1
-            Fraction of total epochs dedicated to linear warmup in 'warmup_cosine'.
+            Fraction of total epochs dedicated to linear warmup when
+            ``warmup_epochs`` is not explicitly provided.
+        warmup_epochs : Optional[int], default=None
+            Explicit number of linear warmup epochs. Overrides ``warmup_ratio``
+            for ``'warmup_cosine'`` and ``'warmup_dynamic'``.
+        dynamic_trigger : Optional[LRReductionTrigger], default=None
+            Trigger strategy for ``'warmup_dynamic'`` or ``'dynamic'``. Defaults
+            to ``PowerLawGainTrigger()`` when omitted.
+        lr_decay_factor : float, default=0.5
+            Multiplicative LR reduction factor for ``'plateau'``, ``'dynamic'``,
+            and ``'warmup_dynamic'``.
+        dynamic_cooldown : int, default=0
+            Post-reduction cooldown epochs for ``DynamicLRScheduler``.
+        allow_below_min_lr : bool, default=False
+            When True, sets ``DynamicLRScheduler(min_lr=0.0)`` so an external
+            ``MinLRKillSwitch`` can detect when LR drops below ``min_lr``.
 
         Returns
         -------
@@ -708,19 +894,61 @@ class OptimizerFactory:
         elif scheduler_type == "cosine":
             return CosineAnnealingLR(optimizer, T_max=epochs, eta_min=min_lr)
         elif scheduler_type == "plateau":
-            return ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=10, min_lr=min_lr)
+            return ReduceLROnPlateau(
+                optimizer,
+                mode="min",
+                factor=lr_decay_factor,
+                patience=10,
+                min_lr=min_lr,
+            )
         elif scheduler_type == "warmup_cosine":
-            warmup_epochs = max(1, int(epochs * warmup_ratio))
-            if warmup_epochs >= epochs:
-                warmup_epochs = max(1, epochs - 1)
-            cosine_epochs = max(1, epochs - warmup_epochs)
+            eff_warmup = (
+                int(warmup_epochs)
+                if warmup_epochs is not None
+                else max(1, int(epochs * warmup_ratio))
+            )
+            if eff_warmup >= epochs:
+                eff_warmup = max(1, epochs - 1)
+            eff_warmup = max(1, eff_warmup)
+            cosine_epochs = max(1, epochs - eff_warmup)
 
-            warmup_sched = LinearLR(optimizer, start_factor=0.1, total_iters=warmup_epochs)
-            cosine_sched = CosineAnnealingLR(optimizer, T_max=cosine_epochs, eta_min=min_lr)
-            return SequentialLR(optimizer, schedulers=[warmup_sched, cosine_sched], milestones=[warmup_epochs])
+            warmup_sched = LinearLR(
+                optimizer, start_factor=0.1, total_iters=eff_warmup
+            )
+            cosine_sched = CosineAnnealingLR(
+                optimizer, T_max=cosine_epochs, eta_min=min_lr
+            )
+            return SequentialLR(
+                optimizer,
+                schedulers=[warmup_sched, cosine_sched],
+                milestones=[eff_warmup],
+            )
+        elif scheduler_type in ("warmup_dynamic", "dynamic"):
+            if scheduler_type == "dynamic":
+                eff_warmup = 0
+            elif warmup_epochs is not None:
+                eff_warmup = max(0, int(warmup_epochs))
+            else:
+                eff_warmup = max(1, int(epochs * warmup_ratio))
+            trigger = (
+                dynamic_trigger
+                if dynamic_trigger is not None
+                else PowerLawGainTrigger()
+            )
+            sched_min_lr = 0.0 if allow_below_min_lr else float(min_lr)
+            return DynamicLRScheduler(
+                optimizer=optimizer,
+                trigger=trigger,
+                warmup_epochs=eff_warmup,
+                start_factor=0.1,
+                factor=lr_decay_factor,
+                min_lr=sched_min_lr,
+                cooldown=dynamic_cooldown,
+            )
         else:
             raise ValueError(
-                f"Unsupported scheduler_type '{scheduler_type}'. Expected 'cosine', 'plateau', 'warmup_cosine', or None."
+                f"Unsupported scheduler_type '{scheduler_type}'. Expected 'cosine', "
+                "'plateau', 'warmup_cosine', 'warmup_dynamic', 'dynamic', or None."
             )
 
     @classmethod
@@ -735,6 +963,10 @@ class OptimizerFactory:
         use_amp: bool = False,
         kill_switch: Optional[KillSwitch] = None,
         warmup_ratio: float = 0.1,
+        warmup_epochs: Optional[int] = None,
+        dynamic_trigger: Optional[LRReductionTrigger] = None,
+        lr_decay_factor: float = 0.5,
+        dynamic_cooldown: int = 0,
     ) -> OptimizerController:
         """Construct an OptimizerController managing an AdamW optimizer instance.
 
@@ -747,7 +979,8 @@ class OptimizerFactory:
         weight_decay : float, default=1e-4
             AdamW weight decay coefficient.
         scheduler_type : Optional[str], default='cosine'
-            Type of scheduler: 'cosine', 'plateau', 'warmup_cosine', or None.
+            Type of scheduler: 'cosine', 'plateau', 'warmup_cosine',
+            'warmup_dynamic', 'dynamic', or None.
         epochs : int, default=100
             Total planned training epochs.
         min_lr : float, default=1e-6
@@ -755,9 +988,17 @@ class OptimizerFactory:
         use_amp : bool, default=False
             Whether to initialize automatic mixed precision GradScaler.
         kill_switch : Optional[KillSwitch], default=None
-            Pluggable safety strategy (NaN divergence, early stopping).
+            Pluggable safety strategy (NaN divergence, early stopping, min LR).
         warmup_ratio : float, default=0.1
-            Warmup epoch ratio for 'warmup_cosine'.
+            Warmup epoch ratio for 'warmup_cosine' or 'warmup_dynamic'.
+        warmup_epochs : Optional[int], default=None
+            Explicit number of warmup epochs overriding ``warmup_ratio``.
+        dynamic_trigger : Optional[LRReductionTrigger], default=None
+            Trigger strategy for ``DynamicLRScheduler``.
+        lr_decay_factor : float, default=0.5
+            Multiplicative LR decay factor for dynamic or plateau schedulers.
+        dynamic_cooldown : int, default=0
+            Post-reduction cooldown epochs for ``DynamicLRScheduler``.
 
         Returns
         -------
@@ -772,6 +1013,11 @@ class OptimizerFactory:
             epochs=epochs,
             min_lr=min_lr,
             warmup_ratio=warmup_ratio,
+            warmup_epochs=warmup_epochs,
+            dynamic_trigger=dynamic_trigger,
+            lr_decay_factor=lr_decay_factor,
+            dynamic_cooldown=dynamic_cooldown,
+            allow_below_min_lr=_contains_min_lr_kill_switch(kill_switch),
         )
         return OptimizerController(
             optimizer=optimizer,
@@ -794,6 +1040,10 @@ class OptimizerFactory:
         use_amp: bool = False,
         kill_switch: Optional[KillSwitch] = None,
         warmup_ratio: float = 0.1,
+        warmup_epochs: Optional[int] = None,
+        dynamic_trigger: Optional[LRReductionTrigger] = None,
+        lr_decay_factor: float = 0.5,
+        dynamic_cooldown: int = 0,
     ) -> OptimizerController:
         """Construct an OptimizerController managing a Lion optimizer instance.
 
@@ -808,7 +1058,8 @@ class OptimizerFactory:
         betas : Tuple[float, float], default=(0.9, 0.99)
             Lion beta parameters.
         scheduler_type : Optional[str], default='cosine'
-            Type of scheduler: 'cosine', 'plateau', 'warmup_cosine', or None.
+            Type of scheduler: 'cosine', 'plateau', 'warmup_cosine',
+            'warmup_dynamic', 'dynamic', or None.
         epochs : int, default=100
             Total planned training epochs.
         min_lr : float, default=1e-6
@@ -816,9 +1067,17 @@ class OptimizerFactory:
         use_amp : bool, default=False
             Whether to initialize automatic mixed precision GradScaler.
         kill_switch : Optional[KillSwitch], default=None
-            Pluggable safety strategy (NaN divergence, early stopping).
+            Pluggable safety strategy (NaN divergence, early stopping, min LR).
         warmup_ratio : float, default=0.1
-            Warmup epoch ratio for 'warmup_cosine'.
+            Warmup epoch ratio for 'warmup_cosine' or 'warmup_dynamic'.
+        warmup_epochs : Optional[int], default=None
+            Explicit number of warmup epochs overriding ``warmup_ratio``.
+        dynamic_trigger : Optional[LRReductionTrigger], default=None
+            Trigger strategy for ``DynamicLRScheduler``.
+        lr_decay_factor : float, default=0.5
+            Multiplicative LR decay factor for dynamic or plateau schedulers.
+        dynamic_cooldown : int, default=0
+            Post-reduction cooldown epochs for ``DynamicLRScheduler``.
 
         Returns
         -------
@@ -833,6 +1092,11 @@ class OptimizerFactory:
             epochs=epochs,
             min_lr=min_lr,
             warmup_ratio=warmup_ratio,
+            warmup_epochs=warmup_epochs,
+            dynamic_trigger=dynamic_trigger,
+            lr_decay_factor=lr_decay_factor,
+            dynamic_cooldown=dynamic_cooldown,
+            allow_below_min_lr=_contains_min_lr_kill_switch(kill_switch),
         )
         return OptimizerController(
             optimizer=optimizer,
@@ -855,6 +1119,10 @@ class OptimizerFactory:
         use_amp: bool = False,
         kill_switch: Optional[KillSwitch] = None,
         warmup_ratio: float = 0.1,
+        warmup_epochs: Optional[int] = None,
+        dynamic_trigger: Optional[LRReductionTrigger] = None,
+        lr_decay_factor: float = 0.5,
+        dynamic_cooldown: int = 0,
         **kwargs: Any,
     ) -> OptimizerController:
         """Construct an OptimizerController dynamically based on an optimizer type identifier.
@@ -870,7 +1138,8 @@ class OptimizerFactory:
         weight_decay : float, default=1e-4
             Weight decay coefficient.
         scheduler_type : Optional[str], default='cosine'
-            Type of scheduler: 'cosine', 'plateau', 'warmup_cosine', or None.
+            Type of scheduler: 'cosine', 'plateau', 'warmup_cosine',
+            'warmup_dynamic', 'dynamic', or None.
         epochs : int, default=100
             Total planned training epochs.
         min_lr : float, default=1e-6
@@ -880,7 +1149,15 @@ class OptimizerFactory:
         kill_switch : Optional[KillSwitch], default=None
             Pluggable safety strategy.
         warmup_ratio : float, default=0.1
-            Warmup epoch ratio for 'warmup_cosine'.
+            Warmup epoch ratio for 'warmup_cosine' or 'warmup_dynamic'.
+        warmup_epochs : Optional[int], default=None
+            Explicit number of warmup epochs overriding ``warmup_ratio``.
+        dynamic_trigger : Optional[LRReductionTrigger], default=None
+            Trigger strategy for ``DynamicLRScheduler``.
+        lr_decay_factor : float, default=0.5
+            Multiplicative LR decay factor for dynamic or plateau schedulers.
+        dynamic_cooldown : int, default=0
+            Post-reduction cooldown epochs for ``DynamicLRScheduler``.
         **kwargs : Any
             Additional algorithm-specific parameters (e.g. betas for Lion).
 
@@ -901,6 +1178,10 @@ class OptimizerFactory:
                 use_amp=use_amp,
                 kill_switch=kill_switch,
                 warmup_ratio=warmup_ratio,
+                warmup_epochs=warmup_epochs,
+                dynamic_trigger=dynamic_trigger,
+                lr_decay_factor=lr_decay_factor,
+                dynamic_cooldown=dynamic_cooldown,
             )
         elif opt_type == "lion":
             betas = kwargs.get("betas", (0.9, 0.99))
@@ -915,6 +1196,10 @@ class OptimizerFactory:
                 use_amp=use_amp,
                 kill_switch=kill_switch,
                 warmup_ratio=warmup_ratio,
+                warmup_epochs=warmup_epochs,
+                dynamic_trigger=dynamic_trigger,
+                lr_decay_factor=lr_decay_factor,
+                dynamic_cooldown=dynamic_cooldown,
             )
         else:
             raise ValueError(
