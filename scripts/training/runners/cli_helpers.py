@@ -1,0 +1,606 @@
+"""Shared CLI argument, validation, builder, and audit helpers for training runners.
+
+Centralizes configuration parsing and object construction for:
+- Composable ``DynamicLRScheduler`` + ``PowerLawGainTrigger`` + ``MinLRKillSwitch``
+- Opt-in ``RollbackWeightSafeguard`` presets (``val_and_train``, ``val_only``,
+  ``divergence_only``, or disabled ``none``)
+
+All training scripts (uPDEt/SMART x temporal/final-step) and parametric study
+runners share these helpers to guarantee uniform CLI flags, validation rules,
+and ``parametros.txt`` audit formatting.
+"""
+
+from __future__ import annotations
+
+import argparse
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from src.training import (
+        KillSwitch,
+        LRReductionTrigger,
+        RollbackWeightSafeguard,
+    )
+
+SCHEDULER_CHOICES: Tuple[str, ...] = (
+    "cosine",
+    "plateau",
+    "warmup_cosine",
+    "warmup_dynamic",
+    "dynamic",
+    "none",
+)
+
+SAFEGUARD_MODE_CHOICES: Tuple[str, ...] = (
+    "none",
+    "val_and_train",
+    "val_only",
+    "divergence_only",
+)
+
+SAFEGUARD_RESTORE_CHOICES: Tuple[str, ...] = ("best", "latest")
+
+OPTIONAL_DYNAMIC_AND_SAFEGUARD_KEYS: FrozenSet[str] = frozenset(
+    {
+        "warmup_epochs",
+        "powerlaw_horizon",
+        "powerlaw_min_gain",
+        "powerlaw_consecutive",
+        "powerlaw_min_shelf",
+        "powerlaw_max_window",
+        "powerlaw_skip",
+        "lr_decay_factor",
+        "stop_below_min_lr",
+        "safeguard_mode",
+        "safeguard_val_median_factor",
+        "safeguard_val_best_factor",
+        "safeguard_train_median_factor",
+        "safeguard_max_rollbacks",
+        "safeguard_restore_source",
+    }
+)
+
+
+def add_dynamic_scheduler_and_safeguard_args(
+    parser: argparse.ArgumentParser,
+    include_min_lr: bool = False,
+) -> None:
+    """Register dynamic LR scheduler and opt-in rollback safeguard CLI arguments.
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        Target argument parser to extend in-place.
+    include_min_lr : bool, default=False
+        If True, also register ``--min_lr`` (used by scripts that did not
+        previously expose ``--min_lr``).
+    """
+    if include_min_lr:
+        parser.add_argument(
+            "--min_lr",
+            type=float,
+            default=1e-6,
+            help="Minimum learning rate floor for scheduler and safeguard (default: 1e-6).",
+        )
+
+    parser.add_argument(
+        "--warmup-epochs",
+        type=int,
+        default=None,
+        dest="warmup_epochs",
+        help=(
+            "Explicit number of linear warmup epochs for 'warmup_dynamic' or "
+            "'warmup_cosine'. Defaults to 10%% of total epochs when omitted."
+        ),
+    )
+    parser.add_argument(
+        "--powerlaw-horizon",
+        type=int,
+        default=20,
+        dest="powerlaw_horizon",
+        help="Forward projection horizon H (epochs) for PowerLawGainTrigger (default: 20).",
+    )
+    parser.add_argument(
+        "--powerlaw-min-gain",
+        type=float,
+        default=5.0,
+        dest="powerlaw_min_gain",
+        help=(
+            "Minimum projected percentage loss reduction over H epochs before "
+            "reducing LR (default: 5.0)."
+        ),
+    )
+    parser.add_argument(
+        "--powerlaw-consecutive",
+        type=int,
+        default=3,
+        dest="powerlaw_consecutive",
+        help=(
+            "Consecutive epochs below --powerlaw-min-gain required to reduce LR "
+            "(default: 3)."
+        ),
+    )
+    parser.add_argument(
+        "--powerlaw-min-shelf",
+        type=int,
+        default=15,
+        dest="powerlaw_min_shelf",
+        help=(
+            "Minimum usable epochs in the current LR shelf before fitting "
+            "PowerLawGainTrigger (default: 15)."
+        ),
+    )
+    parser.add_argument(
+        "--powerlaw-max-window",
+        type=int,
+        default=45,
+        dest="powerlaw_max_window",
+        help=(
+            "Rolling shelf history window cap W for PowerLawGainTrigger; "
+            "pass <= 0 to disable cap (default: 45)."
+        ),
+    )
+    parser.add_argument(
+        "--powerlaw-skip",
+        type=int,
+        default=2,
+        dest="powerlaw_skip",
+        help=(
+            "Post-drop transient epochs skipped after each LR reduction on "
+            "Shelves >= 2 (default: 2)."
+        ),
+    )
+    parser.add_argument(
+        "--lr-decay-factor",
+        type=float,
+        default=0.5,
+        dest="lr_decay_factor",
+        help=(
+            "Multiplicative LR reduction factor for dynamic/plateau schedulers "
+            "and rollback safeguard (default: 0.5)."
+        ),
+    )
+    parser.add_argument(
+        "--stop-below-min-lr",
+        action="store_true",
+        dest="stop_below_min_lr",
+        help=(
+            "Attach MinLRKillSwitch so training stops cleanly once LR drops "
+            "strictly below --min_lr."
+        ),
+    )
+    parser.add_argument(
+        "--safeguard-mode",
+        type=str,
+        default="none",
+        choices=list(SAFEGUARD_MODE_CHOICES),
+        dest="safeguard_mode",
+        help=(
+            "Opt-in anti-explosion RollbackWeightSafeguard preset: "
+            "'none' (disabled, default), 'val_and_train', 'val_only', "
+            "or 'divergence_only'."
+        ),
+    )
+    parser.add_argument(
+        "--safeguard-val-median-factor",
+        type=float,
+        default=2.0,
+        dest="safeguard_val_median_factor",
+        help="Validation spike multiplier vs trailing healthy median (default: 2.0).",
+    )
+    parser.add_argument(
+        "--safeguard-val-best-factor",
+        type=float,
+        default=2.5,
+        dest="safeguard_val_best_factor",
+        help="Validation spike multiplier vs historical best loss (default: 2.5).",
+    )
+    parser.add_argument(
+        "--safeguard-train-median-factor",
+        type=float,
+        default=1.5,
+        dest="safeguard_train_median_factor",
+        help="Training spike multiplier vs trailing healthy median (default: 1.5).",
+    )
+    parser.add_argument(
+        "--safeguard-max-rollbacks",
+        type=int,
+        default=5,
+        dest="safeguard_max_rollbacks",
+        help="Maximum rollbacks permitted before aborting training (default: 5).",
+    )
+    parser.add_argument(
+        "--safeguard-restore-source",
+        type=str,
+        default="best",
+        choices=list(SAFEGUARD_RESTORE_CHOICES),
+        dest="safeguard_restore_source",
+        help="Checkpoint source restored on rollback: 'best' or 'latest' (default: 'best').",
+    )
+
+
+def build_kill_switch_from_args(args: argparse.Namespace) -> Optional[KillSwitch]:
+    """Build single or composite ``KillSwitch`` from parsed CLI arguments.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed CLI arguments from a training runner script.
+
+    Returns
+    -------
+    Optional[KillSwitch]
+        Configured kill switch instance, or ``None`` if no stopping guards were requested.
+    """
+    from src.training import (
+        CompositeKillSwitch,
+        ConvergenceRateKillSwitch,
+        EarlyStoppingKillSwitch,
+        MinLRKillSwitch,
+    )
+
+    switches: List[KillSwitch] = []
+    if getattr(args, "early_stopping_patience", None) is not None:
+        switches.append(
+            EarlyStoppingKillSwitch(
+                patience=args.early_stopping_patience,
+                min_delta=getattr(args, "early_stopping_min_delta", 1e-4),
+                min_epochs=getattr(args, "stopping_min_epochs", 0),
+            )
+        )
+    elif getattr(args, "convergence_window", None) is not None:
+        switches.append(
+            ConvergenceRateKillSwitch(
+                window_size=args.convergence_window,
+                min_rate=getattr(args, "convergence_min_rate", 0.002),
+                patience=getattr(args, "convergence_patience", 3),
+                min_epochs=getattr(args, "stopping_min_epochs", 0),
+            )
+        )
+
+    if getattr(args, "stop_below_min_lr", False):
+        switches.append(MinLRKillSwitch(min_lr=getattr(args, "min_lr", 1e-6)))
+
+    if not switches:
+        return None
+    if len(switches) == 1:
+        return switches[0]
+    return CompositeKillSwitch(switches)
+
+
+def build_dynamic_trigger_from_args(
+    args: argparse.Namespace,
+) -> Optional[LRReductionTrigger]:
+    """Construct ``PowerLawGainTrigger`` when a dynamic scheduler is requested.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed CLI arguments from a training runner script.
+
+    Returns
+    -------
+    Optional[LRReductionTrigger]
+        Configured ``PowerLawGainTrigger`` if ``args.scheduler`` is
+        ``'warmup_dynamic'`` or ``'dynamic'``, otherwise ``None``.
+    """
+    if getattr(args, "scheduler", None) not in ("warmup_dynamic", "dynamic"):
+        return None
+
+    from src.training import PowerLawGainTrigger
+
+    raw_max_window = getattr(args, "powerlaw_max_window", 45)
+    max_window: Optional[int] = (
+        None if raw_max_window is None or int(raw_max_window) <= 0 else int(raw_max_window)
+    )
+    return PowerLawGainTrigger(
+        horizon=int(getattr(args, "powerlaw_horizon", 20)),
+        min_gain_pct=float(getattr(args, "powerlaw_min_gain", 5.0)),
+        consecutive=int(getattr(args, "powerlaw_consecutive", 3)),
+        min_shelf_epochs=int(getattr(args, "powerlaw_min_shelf", 15)),
+        post_drop_skip=int(getattr(args, "powerlaw_skip", 2)),
+        max_window=max_window,
+    )
+
+
+def build_safeguard_from_args(
+    args: argparse.Namespace,
+    total_epochs: Optional[int] = None,
+) -> Optional[RollbackWeightSafeguard]:
+    """Construct an opt-in ``RollbackWeightSafeguard`` from CLI preset flags.
+
+    Returns ``None`` when ``--safeguard-mode`` is ``'none'`` (the default),
+    enforcing strict opt-in Dependency Injection.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed CLI arguments from a training runner script.
+    total_epochs : Optional[int], default=None
+        Optional epoch budget used to derive default warmup protection when
+        ``--warmup-epochs`` is omitted.
+
+    Returns
+    -------
+    Optional[RollbackWeightSafeguard]
+        Configured safeguard coordinator, or ``None`` if disabled.
+    """
+    mode = getattr(args, "safeguard_mode", "none")
+    if mode in (None, "none"):
+        return None
+
+    from src.training import (
+        CompositeSafeguardPolicy,
+        NumericalDivergencePolicy,
+        RollbackWeightSafeguard,
+        SafeguardPolicy,
+        TrainSpikeSafeguardPolicy,
+        ValSpikeSafeguardPolicy,
+    )
+
+    warmup_epochs_arg = getattr(args, "warmup_epochs", None)
+    scheduler_name = getattr(args, "scheduler", None)
+    if warmup_epochs_arg is not None:
+        warmup_protect = max(0, int(warmup_epochs_arg))
+    elif scheduler_name in ("warmup_dynamic", "warmup_cosine"):
+        eff_epochs = int(total_epochs if total_epochs is not None else args.epochs)
+        warmup_protect = max(1, int(eff_epochs * 0.1))
+    else:
+        warmup_protect = 0
+
+    div_policy = NumericalDivergencePolicy()
+    policy: SafeguardPolicy
+    if mode == "divergence_only":
+        policy = div_policy
+    elif mode == "val_only":
+        val_policy = ValSpikeSafeguardPolicy(
+            median_window=5,
+            median_factor=float(getattr(args, "safeguard_val_median_factor", 2.0)),
+            best_factor=float(getattr(args, "safeguard_val_best_factor", 2.5)),
+            min_epochs=warmup_protect,
+        )
+        policy = CompositeSafeguardPolicy([div_policy, val_policy], mode="or")
+    elif mode == "val_and_train":
+        val_policy = ValSpikeSafeguardPolicy(
+            median_window=5,
+            median_factor=float(getattr(args, "safeguard_val_median_factor", 2.0)),
+            best_factor=float(getattr(args, "safeguard_val_best_factor", 2.5)),
+            min_epochs=warmup_protect,
+        )
+        train_policy = TrainSpikeSafeguardPolicy(
+            median_window=5,
+            median_factor=float(getattr(args, "safeguard_train_median_factor", 1.5)),
+            min_epochs=warmup_protect,
+        )
+        policy = CompositeSafeguardPolicy(
+            [
+                div_policy,
+                CompositeSafeguardPolicy([val_policy, train_policy], mode="and"),
+            ],
+            mode="or",
+        )
+    else:
+        raise ValueError(
+            f"Unsupported safeguard_mode '{mode}'. Expected one of {SAFEGUARD_MODE_CHOICES}."
+        )
+
+    return RollbackWeightSafeguard(
+        policy=policy,
+        lr_decay_factor=float(getattr(args, "lr_decay_factor", 0.5)),
+        max_rollbacks=int(getattr(args, "safeguard_max_rollbacks", 5)),
+        min_lr=float(getattr(args, "min_lr", 1e-6)),
+        restore_source=getattr(args, "safeguard_restore_source", "best"),
+    )
+
+
+def restore_safeguard_state(
+    safeguard: Optional[RollbackWeightSafeguard],
+    loaded_payload: Dict[str, Any],
+) -> None:
+    """Restore persisted safeguard state from a checkpoint payload if present.
+
+    Parameters
+    ----------
+    safeguard : Optional[RollbackWeightSafeguard]
+        Active safeguard coordinator (or ``None`` if disabled).
+    loaded_payload : Dict[str, Any]
+        Checkpoint dictionary returned by ``checkpointer.load_checkpoint``.
+    """
+    if safeguard is None:
+        return
+    saved_state = loaded_payload.get("safeguard_state_dict")
+    if isinstance(saved_state, dict):
+        safeguard.load_state_dict(saved_state)
+
+
+def _get_field(source: Any, key: str, default: Any = None) -> Any:
+    """Read an attribute from an argparse.Namespace or key from a dict."""
+    if isinstance(source, dict):
+        return source.get(key, default)
+    return getattr(source, key, default)
+
+
+def format_dynamic_and_safeguard_audit_lines(source: Any) -> List[str]:
+    """Format dynamic scheduler and safeguard settings for ``parametros.txt``.
+
+    Parameters
+    ----------
+    source : Any
+        Either an ``argparse.Namespace`` or a run configuration ``dict``.
+
+    Returns
+    -------
+    List[str]
+        Formatted audit lines ready to append to ``parametros.txt``.
+    """
+    lines: List[str] = []
+    scheduler = _get_field(source, "scheduler", None)
+    warmup_epochs = _get_field(source, "warmup_epochs", None)
+    if warmup_epochs is not None or scheduler in ("warmup_dynamic", "dynamic"):
+        lines.append(f"  warmup_epochs:                {warmup_epochs}")
+    if scheduler in ("warmup_dynamic", "dynamic"):
+        lines.extend(
+            [
+                f"  powerlaw_horizon:             {_get_field(source, 'powerlaw_horizon', 20)}",
+                f"  powerlaw_min_gain:            {_get_field(source, 'powerlaw_min_gain', 5.0)}",
+                f"  powerlaw_consecutive:         {_get_field(source, 'powerlaw_consecutive', 3)}",
+                f"  powerlaw_min_shelf:           {_get_field(source, 'powerlaw_min_shelf', 15)}",
+                f"  powerlaw_max_window:          {_get_field(source, 'powerlaw_max_window', 45)}",
+                f"  powerlaw_skip:                {_get_field(source, 'powerlaw_skip', 2)}",
+            ]
+        )
+    lr_decay_factor = _get_field(source, "lr_decay_factor", None)
+    if lr_decay_factor is not None and (
+        scheduler in ("warmup_dynamic", "dynamic", "plateau")
+        or _get_field(source, "safeguard_mode", "none") not in (None, "none")
+    ):
+        lines.append(f"  lr_decay_factor:              {lr_decay_factor}")
+
+    stop_below_min_lr = bool(_get_field(source, "stop_below_min_lr", False))
+    if stop_below_min_lr:
+        lines.append(f"  stop_below_min_lr:            {stop_below_min_lr}")
+
+    safeguard_mode = _get_field(source, "safeguard_mode", "none") or "none"
+    lines.append(f"  safeguard_mode:               {safeguard_mode}")
+    if safeguard_mode != "none":
+        lines.extend(
+            [
+                f"  safeguard_val_median_factor:  {_get_field(source, 'safeguard_val_median_factor', 2.0)}",
+                f"  safeguard_val_best_factor:    {_get_field(source, 'safeguard_val_best_factor', 2.5)}",
+                f"  safeguard_train_median_factor:{_get_field(source, 'safeguard_train_median_factor', 1.5)}",
+                f"  safeguard_max_rollbacks:      {_get_field(source, 'safeguard_max_rollbacks', 5)}",
+                f"  safeguard_restore_source:     {_get_field(source, 'safeguard_restore_source', 'best')}",
+            ]
+        )
+    return lines
+
+
+def validate_dynamic_and_safeguard_config(run_config: Dict[str, Any]) -> None:
+    """Validate optional dynamic scheduler and safeguard parameters in a sweep config.
+
+    Parameters
+    ----------
+    run_config : Dict[str, Any]
+        Single-run configuration dictionary from a parametric study runner.
+
+    Raises
+    ------
+    ValueError
+        If any dynamic scheduler or safeguard hyperparameter is out of bounds.
+    """
+    scheduler = run_config.get("scheduler")
+    if scheduler is not None and scheduler not in SCHEDULER_CHOICES:
+        raise ValueError(
+            f"Unsupported scheduler '{scheduler}'. Expected one of {SCHEDULER_CHOICES}."
+        )
+
+    warmup_epochs = run_config.get("warmup_epochs")
+    if warmup_epochs is not None and int(warmup_epochs) < 0:
+        raise ValueError(f"warmup_epochs must be >= 0, got {warmup_epochs}.")
+
+    horizon = run_config.get("powerlaw_horizon")
+    if horizon is not None and int(horizon) < 1:
+        raise ValueError(f"powerlaw_horizon must be >= 1, got {horizon}.")
+
+    min_gain = run_config.get("powerlaw_min_gain")
+    if min_gain is not None and float(min_gain) < 0.0:
+        raise ValueError(f"powerlaw_min_gain must be >= 0.0, got {min_gain}.")
+
+    consecutive = run_config.get("powerlaw_consecutive")
+    if consecutive is not None and int(consecutive) < 1:
+        raise ValueError(f"powerlaw_consecutive must be >= 1, got {consecutive}.")
+
+    min_shelf = run_config.get("powerlaw_min_shelf")
+    if min_shelf is not None and int(min_shelf) < 4:
+        raise ValueError(f"powerlaw_min_shelf must be >= 4, got {min_shelf}.")
+
+    max_window = run_config.get("powerlaw_max_window")
+    eff_min_shelf = int(min_shelf) if min_shelf is not None else 15
+    if max_window is not None and int(max_window) > 0 and int(max_window) < eff_min_shelf:
+        raise ValueError(
+            f"powerlaw_max_window ({max_window}) must be >= powerlaw_min_shelf "
+            f"({eff_min_shelf}) or <= 0 to disable."
+        )
+
+    skip = run_config.get("powerlaw_skip")
+    if skip is not None and int(skip) < 0:
+        raise ValueError(f"powerlaw_skip must be >= 0, got {skip}.")
+
+    lr_decay_factor = run_config.get("lr_decay_factor")
+    if lr_decay_factor is not None and not 0.0 < float(lr_decay_factor) < 1.0:
+        raise ValueError(f"lr_decay_factor must be in (0, 1), got {lr_decay_factor}.")
+
+    safeguard_mode = run_config.get("safeguard_mode")
+    if safeguard_mode is not None and safeguard_mode not in SAFEGUARD_MODE_CHOICES:
+        raise ValueError(
+            f"Unsupported safeguard_mode '{safeguard_mode}'. "
+            f"Expected one of {SAFEGUARD_MODE_CHOICES}."
+        )
+
+    for key in (
+        "safeguard_val_median_factor",
+        "safeguard_val_best_factor",
+        "safeguard_train_median_factor",
+    ):
+        val = run_config.get(key)
+        if val is not None and float(val) <= 1.0:
+            raise ValueError(f"{key} must be > 1.0, got {val}.")
+
+    max_rollbacks = run_config.get("safeguard_max_rollbacks")
+    if max_rollbacks is not None and int(max_rollbacks) < 0:
+        raise ValueError(f"safeguard_max_rollbacks must be >= 0, got {max_rollbacks}.")
+
+    restore_source = run_config.get("safeguard_restore_source")
+    if restore_source is not None and restore_source not in SAFEGUARD_RESTORE_CHOICES:
+        raise ValueError(
+            f"Unsupported safeguard_restore_source '{restore_source}'. "
+            f"Expected one of {SAFEGUARD_RESTORE_CHOICES}."
+        )
+
+
+def append_dynamic_and_safeguard_cli_args(
+    cmd: List[str],
+    run_config: Dict[str, Any],
+) -> None:
+    """Append configured dynamic scheduler and safeguard flags to a CLI command list.
+
+    Only emits flags whose keys are explicitly present (and non-None/enabled) in
+    ``run_config``, preserving backward compatibility with legacy sweep configs.
+
+    Parameters
+    ----------
+    cmd : List[str]
+        Mutable CLI command token list to extend in-place.
+    run_config : Dict[str, Any]
+        Single-run configuration dictionary from a parametric study runner.
+    """
+    value_flag_map: Tuple[Tuple[str, str], ...] = (
+        ("warmup_epochs", "--warmup-epochs"),
+        ("powerlaw_horizon", "--powerlaw-horizon"),
+        ("powerlaw_min_gain", "--powerlaw-min-gain"),
+        ("powerlaw_consecutive", "--powerlaw-consecutive"),
+        ("powerlaw_min_shelf", "--powerlaw-min-shelf"),
+        ("powerlaw_max_window", "--powerlaw-max-window"),
+        ("powerlaw_skip", "--powerlaw-skip"),
+        ("lr_decay_factor", "--lr-decay-factor"),
+    )
+    for key, flag in value_flag_map:
+        if run_config.get(key) is not None:
+            cmd.extend([flag, str(run_config[key])])
+
+    if run_config.get("stop_below_min_lr", False):
+        cmd.append("--stop-below-min-lr")
+
+    safeguard_mode = run_config.get("safeguard_mode")
+    if safeguard_mode is not None and safeguard_mode != "none":
+        cmd.extend(["--safeguard-mode", str(safeguard_mode)])
+        safeguard_value_flags: Tuple[Tuple[str, str], ...] = (
+            ("safeguard_val_median_factor", "--safeguard-val-median-factor"),
+            ("safeguard_val_best_factor", "--safeguard-val-best-factor"),
+            ("safeguard_train_median_factor", "--safeguard-train-median-factor"),
+            ("safeguard_max_rollbacks", "--safeguard-max-rollbacks"),
+            ("safeguard_restore_source", "--safeguard-restore-source"),
+        )
+        for key, flag in safeguard_value_flags:
+            if run_config.get(key) is not None:
+                cmd.extend([flag, str(run_config[key])])

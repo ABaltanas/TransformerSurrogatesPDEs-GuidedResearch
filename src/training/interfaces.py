@@ -331,6 +331,120 @@ class KillSwitch(ABC):
         del state
 
 
+class LRReductionTrigger(ABC):
+    """Strategy interface deciding when a dynamic LR scheduler should reduce LR.
+
+    Concrete triggers evaluate epoch-level loss telemetry within the current
+    constant-LR shelf and return ``True`` when the learning rate should be
+    reduced. Triggers can be freely composed with ``AND`` / ``OR`` semantics via
+    ``CompositeLRReductionTrigger``.
+    """
+
+    @abstractmethod
+    def evaluate(
+        self,
+        val_loss: Optional[float],
+        train_loss: Optional[float] = None,
+    ) -> bool:
+        """Record completed-epoch losses and return True if LR should be reduced.
+
+        Parameters
+        ----------
+        val_loss : Optional[float]
+            Validation loss for the completed epoch.
+        train_loss : Optional[float], default=None
+            Optional training loss for the completed epoch.
+
+        Returns
+        -------
+        bool
+            True if this trigger recommends reducing the learning rate now.
+        """
+        pass
+
+    @abstractmethod
+    def reset_shelf(self) -> None:
+        """Reset per-shelf buffers and streaks after a learning rate reduction."""
+        pass
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return serializable internal state for checkpoint persistence."""
+        return {}
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        """Restore internal state from a checkpoint payload."""
+        del state
+
+
+class SafeguardPolicy(ABC):
+    """Strategy interface detecting explosions or loss spikes for rollback recovery.
+
+    Concrete policies inspect batch-level and/or epoch-level loss telemetry and
+    return a human-readable trigger reason string when a rollback should occur
+    (or ``None`` when training is healthy). Policies can be composed with
+    ``AND`` / ``OR`` semantics via ``CompositeSafeguardPolicy``.
+    """
+
+    def check_step(self, loss_val: float, grad_norm: float) -> Optional[str]:
+        """Evaluate step telemetry; return a trigger reason string or None.
+
+        Parameters
+        ----------
+        loss_val : float
+            Current mini-batch loss scalar.
+        grad_norm : float
+            Gradient norm before clipping.
+
+        Returns
+        -------
+        Optional[str]
+            Diagnostic trigger reason if mid-epoch rollback is required, else None.
+        """
+        del loss_val, grad_norm
+        return None
+
+    @abstractmethod
+    def check_epoch(
+        self,
+        val_loss: Optional[float],
+        train_loss: Optional[float],
+        best_val_loss: float,
+        epoch: int,
+    ) -> Optional[str]:
+        """Evaluate epoch telemetry; return a trigger reason string or None.
+
+        Parameters
+        ----------
+        val_loss : Optional[float]
+            Validation loss for the completed epoch.
+        train_loss : Optional[float]
+            Training loss for the completed epoch.
+        best_val_loss : float
+            Lowest healthy validation loss recorded prior to this epoch.
+        epoch : int
+            1-indexed completed epoch number.
+
+        Returns
+        -------
+        Optional[str]
+            Diagnostic trigger reason if end-of-epoch rollback is required, else None.
+        """
+        pass
+
+    @abstractmethod
+    def reset_after_rollback(self) -> None:
+        """Reset transient spike buffers immediately after executing a rollback."""
+        pass
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return serializable internal state for checkpoint persistence."""
+        return {}
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        """Restore internal state from a checkpoint payload."""
+        del state
+
+
 class Optimizer(ABC):
     """Abstract interface (Bridge Abstraction) managing parameter updates and schedules."""
 

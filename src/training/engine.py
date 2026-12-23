@@ -1,5 +1,6 @@
 """Orchestrator for surrogate model training, validation, and optimization."""
 
+import inspect
 from typing import Any, Dict, Optional
 
 import torch
@@ -12,6 +13,11 @@ from src.training.interfaces import (
     Optimizer,
     TelemetryLogger,
 )
+from src.training.safeguards import RollbackWeightSafeguard
+
+
+class _MidEpochRollbackSignal(Exception):
+    """Internal control-flow signal raised when mid-epoch divergence triggers rollback."""
 
 
 class TrainingEngine:
@@ -54,6 +60,9 @@ class TrainingEngine:
         ``CliProgressMonitor``, ``JsonMetricsLogger``, ``CompositeTelemetryLogger``.
     use_amp : bool, default=False
         Enable automatic mixed precision (FP16) on CUDA devices.
+    safeguard : Optional[RollbackWeightSafeguard], default=None
+        Optional opt-in anti-explosion rollback coordinator. When ``None``
+        (default), no automatic checkpoint rollback is performed.
 
     Raises
     ------
@@ -75,6 +84,7 @@ class TrainingEngine:
         checkpointer: CheckpointHandler,
         logger: TelemetryLogger,
         use_amp: bool = False,
+        safeguard: Optional[RollbackWeightSafeguard] = None,
     ) -> None:
         actual_batch_type = getattr(batch_loader, "BATCH_TYPE", None)
         expected_batch_type = getattr(model_wrapper, "EXPECTED_BATCH_TYPE", None)
@@ -102,6 +112,12 @@ class TrainingEngine:
         self.checkpointer = checkpointer
         self.logger = logger
         self.use_amp = use_amp
+        self.safeguard: Optional[RollbackWeightSafeguard] = safeguard
+
+        epoch_step_params = inspect.signature(optimizer.epoch_step).parameters
+        self._optimizer_accepts_train_metric: bool = (
+            "train_metric" in epoch_step_params
+        )
 
     def train(
         self,
@@ -158,17 +174,96 @@ class TrainingEngine:
         for epoch in range(start_epoch, epochs + 1):
             self.logger.start_epoch(epoch, epochs, len(train_loader))
 
-            # 1. Training step across all batches in train_loader
-            train_metrics = self._train_epoch(epoch, epochs, device, max_grad_norm)
+            # 1-2. Training and validation steps (with optional mid-epoch rollback)
+            rollback_reason: Optional[str] = None
+            try:
+                train_metrics = self._train_epoch(epoch, epochs, device, max_grad_norm)
+                val_metrics = self._validate_epoch(device)
+            except _MidEpochRollbackSignal as mid_exc:
+                train_metrics = {"loss_total": float("nan")}
+                val_metrics = {"loss_total": float("nan")}
+                rollback_reason = str(mid_exc)
 
-            # 2. Validation step across all batches in val_loader
-            val_metrics = self._validate_epoch(device)
+            # 2b. Optional anti-explosion safeguard evaluation BEFORE scheduler & save
+            if rollback_reason is None and self.safeguard is not None:
+                rollback_reason = self.safeguard.check_epoch(
+                    val_loss=val_metrics.get("loss_total", None),
+                    train_loss=train_metrics.get("loss_total", None),
+                    best_val_loss=best_val_loss,
+                    epoch=epoch,
+                )
+
+            if rollback_reason is not None and self.safeguard is not None:
+                try:
+                    event = self.safeguard.execute_rollback(
+                        model=model,
+                        optimizer_controller=self.optimizer,
+                        checkpointer=self.checkpointer,
+                        device=device,
+                        epoch=epoch,
+                        reason=rollback_reason,
+                    )
+                except StopIteration as stop_exc:
+                    current_lr = self.optimizer.get_learning_rate()
+                    stop_reason = str(stop_exc)
+                    stopped_epoch = epoch
+                    self.logger.end_epoch(
+                        epoch,
+                        epochs,
+                        train_metrics,
+                        val_metrics,
+                        current_lr,
+                    )
+                    save_states = self._collect_save_states()
+                    self.checkpointer.save(
+                        epoch=epoch,
+                        model=model,
+                        metrics=val_metrics,
+                        is_best=False,
+                        early_stopped=True,
+                        stop_reason=stop_reason,
+                        **save_states,
+                    )
+                    print(f"\n[RollbackWeightSafeguard] {stop_reason}")
+                    early_stopped = True
+                    break
+
+                print(
+                    f"\n[RollbackWeightSafeguard] Epoch {epoch}: {event['reason']} | "
+                    f"Restored '{event['restore_source']}' checkpoint "
+                    f"(epoch {event['restored_epoch']}), "
+                    f"LR {event['old_lr']:.2e} -> {event['new_lr']:.2e} "
+                    f"(rollback {event['rollback_index']}/"
+                    f"{self.safeguard.max_rollbacks})."
+                )
+                self.logger.end_epoch(
+                    epoch,
+                    epochs,
+                    train_metrics,
+                    val_metrics,
+                    float(event["new_lr"]),
+                )
+                save_states = self._collect_save_states()
+                self.checkpointer.save(
+                    epoch=epoch,
+                    model=model,
+                    metrics=val_metrics,
+                    is_best=False,
+                    **save_states,
+                )
+                continue
 
             # 3. Learning rate schedule step & health check
             try:
-                current_lr = self.optimizer.epoch_step(
-                    val_metrics.get("loss_total", None)
-                )
+                if self._optimizer_accepts_train_metric:
+                    current_lr = self.optimizer.epoch_step(
+                        val_metrics.get("loss_total", None),
+                        train_metric=train_metrics.get("loss_total", None),
+                    )
+                else:
+                    current_lr = self.optimizer.epoch_step(
+                        val_metrics.get("loss_total", None)
+                    )
             except StopIteration as stop_exc:
                 current_lr = self.optimizer.get_learning_rate()
                 stop_reason = str(stop_exc)
@@ -185,9 +280,7 @@ class TrainingEngine:
                 if is_best:
                     best_val_loss = val_loss
 
-                save_states: Dict[str, Any] = {}
-                if hasattr(self.optimizer, "get_state_dict"):
-                    save_states = self.optimizer.get_state_dict()
+                save_states = self._collect_save_states()
                 self.checkpointer.save(
                     epoch=epoch,
                     model=model,
@@ -216,10 +309,7 @@ class TrainingEngine:
             if is_best:
                 best_val_loss = val_loss
 
-            save_states = {}
-            if hasattr(self.optimizer, "get_state_dict"):
-                save_states = self.optimizer.get_state_dict()
-
+            save_states = self._collect_save_states()
             self.checkpointer.save(
                 epoch=epoch,
                 model=model,
@@ -233,11 +323,23 @@ class TrainingEngine:
             "best_val_loss": best_val_loss,
             "best_checkpoint": self.checkpointer.get_best_checkpoint_path(),
         }
+        if self.safeguard is not None:
+            summary["rollback_count"] = self.safeguard.rollback_count
+            summary["rollback_history"] = list(self.safeguard.rollback_history)
         if early_stopped:
             summary["early_stopped"] = True
             summary["stopped_epoch"] = stopped_epoch
             summary["stop_reason"] = stop_reason
         return summary
+
+    def _collect_save_states(self) -> Dict[str, Any]:
+        """Collect optimizer and optional safeguard state dictionaries for checkpointing."""
+        save_states: Dict[str, Any] = {}
+        if hasattr(self.optimizer, "get_state_dict"):
+            save_states = dict(self.optimizer.get_state_dict())
+        if self.safeguard is not None:
+            save_states["safeguard_state_dict"] = self.safeguard.state_dict()
+        return save_states
 
     def _train_epoch(
         self,
@@ -278,15 +380,31 @@ class TrainingEngine:
                     batch,
                 )
 
+            loss_val = float(loss.item()) if torch.is_tensor(loss) else float(loss)
+            if self.safeguard is not None:
+                pre_step_reason = self.safeguard.check_step(
+                    loss_val=loss_val,
+                    grad_norm=0.0,
+                )
+                if pre_step_reason is not None:
+                    raise _MidEpochRollbackSignal(pre_step_reason)
+
             # Backward pass, gradient clipping, and weight update
-            self.optimizer.step(loss, max_grad_norm=max_grad_norm)
+            grad_norm = self.optimizer.step(loss, max_grad_norm=max_grad_norm)
+            if self.safeguard is not None:
+                post_step_reason = self.safeguard.check_step(
+                    loss_val=loss_val,
+                    grad_norm=float(grad_norm),
+                )
+                if post_step_reason is not None:
+                    raise _MidEpochRollbackSignal(post_step_reason)
 
             # Accumulate loss metrics for epoch averaging
             for k, v in loss_components.items():
                 accumulated_losses[k] = accumulated_losses.get(k, 0.0) + v
 
             current_lr = self.optimizer.get_learning_rate()
-            self.logger.update_batch(batch_idx, loss.item(), current_lr)
+            self.logger.update_batch(batch_idx, loss_val, current_lr)
 
         return {k: v / max(1, total_batches) for k, v in accumulated_losses.items()}
 

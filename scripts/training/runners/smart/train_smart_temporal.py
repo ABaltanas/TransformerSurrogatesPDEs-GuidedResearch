@@ -26,14 +26,20 @@ PROJECT_ROOT = Path(__file__).resolve().parents[4]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from scripts.training.runners.cli_helpers import (
+    SCHEDULER_CHOICES,
+    add_dynamic_scheduler_and_safeguard_args,
+    build_dynamic_trigger_from_args,
+    build_kill_switch_from_args,
+    build_safeguard_from_args,
+    format_dynamic_and_safeguard_audit_lines,
+    restore_safeguard_state,
+)
 from src.training import (
     CliProgressMonitor,
     CompositeTelemetryLogger,
-    ConvergenceRateKillSwitch,
     DieDatasetSurfVolBatchLoader,
-    EarlyStoppingKillSwitch,
     JsonMetricsLogger,
-    KillSwitch,
     OptimizerController,
     OptimizerFactory,
     RelativeL2LossEngine,
@@ -141,9 +147,10 @@ def parse_args() -> argparse.Namespace:
         "--scheduler",
         type=str,
         default="cosine",
-        choices=["cosine", "plateau", "warmup_cosine", "none"],
+        choices=list(SCHEDULER_CHOICES),
         help="LR scheduler.",
     )
+    add_dynamic_scheduler_and_safeguard_args(parser, include_min_lr=False)
     stopping_group = parser.add_mutually_exclusive_group()
     stopping_group.add_argument(
         "--early-stopping-patience",
@@ -289,6 +296,7 @@ def write_parametros_txt(
     lines.append(f"  min_lr:                       {getattr(args, 'min_lr', 1e-6)}")
     lines.append(f"  weight_decay:                 {args.weight_decay}")
     lines.append(f"  scheduler:                    {args.scheduler}")
+    lines.extend(format_dynamic_and_safeguard_audit_lines(args))
     lines.append(f"  early_stopping_patience:      {args.early_stopping_patience}")
     lines.append(f"  early_stopping_min_delta:     {getattr(args, 'early_stopping_min_delta', 1e-4)}")
     lines.append(f"  convergence_window:           {getattr(args, 'convergence_window', None)}")
@@ -333,6 +341,8 @@ def write_parametros_txt(
             lines.append(f"  Elapsed Wall-Clock Time:      {duration_s:.1f} s")
         if summary and "best_checkpoint" in summary:
             lines.append(f"  Best Checkpoint Path:         {summary['best_checkpoint']}")
+        if summary and "rollback_count" in summary:
+            lines.append(f"  rollback_count:               {summary['rollback_count']}")
         if summary and summary.get("early_stopped"):
             lines.append(f"  early_stopped:                True")
             if summary.get("stopped_epoch") is not None:
@@ -422,20 +432,8 @@ def main() -> None:
     loss_engine = RelativeL2LossEngine()
 
     scheduler_type = None if args.scheduler == "none" else args.scheduler
-    kill_switch: Optional[KillSwitch] = None
-    if args.early_stopping_patience is not None:
-        kill_switch = EarlyStoppingKillSwitch(
-            patience=args.early_stopping_patience,
-            min_delta=args.early_stopping_min_delta,
-            min_epochs=args.stopping_min_epochs,
-        )
-    elif args.convergence_window is not None:
-        kill_switch = ConvergenceRateKillSwitch(
-            window_size=args.convergence_window,
-            min_rate=args.convergence_min_rate,
-            patience=args.convergence_patience,
-            min_epochs=args.stopping_min_epochs,
-        )
+    kill_switch = build_kill_switch_from_args(args)
+    dynamic_trigger = build_dynamic_trigger_from_args(args)
 
     args.models_dir.mkdir(parents=True, exist_ok=True)
     write_parametros_txt(args.models_dir / "parametros.txt", args)
@@ -486,7 +484,11 @@ def main() -> None:
         min_lr=args.min_lr,
         use_amp=args.use_amp,
         kill_switch=kill_switch,
+        warmup_epochs=args.warmup_epochs,
+        dynamic_trigger=dynamic_trigger,
+        lr_decay_factor=args.lr_decay_factor,
     )
+    safeguard = build_safeguard_from_args(args, total_epochs=scheduler_epochs)
 
     if args.resume is not None:
         ckpt_target = Path(args.resume)
@@ -508,6 +510,7 @@ def main() -> None:
         optimizer.load_state(
             loaded_payload, device=device, step_scheduler_to_epoch=resumed_epoch
         )
+        restore_safeguard_state(safeguard, loaded_payload)
         best_val_loss = checkpointer.get_best_val_loss()
 
         print(f"Resumed at Starting Epoch: {start_epoch} / {args.epochs}")
@@ -537,6 +540,7 @@ def main() -> None:
         checkpointer=checkpointer,
         logger=composite_logger,
         use_amp=args.use_amp,
+        safeguard=safeguard,
     )
 
     # 7. Execute Training Loop

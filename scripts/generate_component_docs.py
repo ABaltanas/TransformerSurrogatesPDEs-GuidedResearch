@@ -77,13 +77,18 @@ ENGINE_TARGETS: Tuple[EngineDocTarget, ...] = (
             "BatchLoader",
             "LossEngine",
             "Optimizer",
+            "LRReductionTrigger",
             "KillSwitch",
+            "RollbackWeightSafeguard",
+            "SafeguardPolicy",
             "CheckpointHandler",
             "TelemetryLogger",
         ),
         standalone_roles={
             "OptimizerFactory": "Optimizer",
             "Lion": "Optimizer",
+            "DynamicLRScheduler": "Optimizer",
+            "RollbackWeightSafeguard": "RollbackWeightSafeguard",
         },
     ),
     EngineDocTarget(
