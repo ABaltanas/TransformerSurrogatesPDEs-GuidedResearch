@@ -1,6 +1,7 @@
 """Orchestrator for surrogate model training, validation, and optimization."""
 
 import inspect
+import time
 from typing import Any, Dict, Optional
 
 import torch
@@ -63,12 +64,21 @@ class TrainingEngine:
     safeguard : Optional[RollbackWeightSafeguard], default=None
         Optional opt-in anti-explosion rollback coordinator. When ``None``
         (default), no automatic checkpoint rollback is performed.
+    sync_cuda_timing : bool, default=False
+        If True and running on CUDA, synchronize the device around each pure
+        training step before reading ``time.perf_counter()`` for accurate
+        ``WallClockBudget`` / ``WallClockKillSwitch`` measurements.
+    flops_per_step : float, default=0.0
+        Optional measured or estimated FLOPs per optimizer step forwarded to
+        ``optimizer.record_step_budget(...)`` (>= 0.0).
 
     Raises
     ------
     TypeError
         If ``batch_loader.BATCH_TYPE`` is not compatible with
         ``model_wrapper.EXPECTED_BATCH_TYPE``.
+    ValueError
+        If ``flops_per_step < 0.0``.
 
     See Also
     --------
@@ -85,7 +95,11 @@ class TrainingEngine:
         logger: TelemetryLogger,
         use_amp: bool = False,
         safeguard: Optional[RollbackWeightSafeguard] = None,
+        sync_cuda_timing: bool = False,
+        flops_per_step: float = 0.0,
     ) -> None:
+        if float(flops_per_step) < 0.0:
+            raise ValueError(f"flops_per_step must be >= 0.0, got {flops_per_step}")
         actual_batch_type = getattr(batch_loader, "BATCH_TYPE", None)
         expected_batch_type = getattr(model_wrapper, "EXPECTED_BATCH_TYPE", None)
         if not isinstance(actual_batch_type, type) or not isinstance(
@@ -113,6 +127,8 @@ class TrainingEngine:
         self.logger = logger
         self.use_amp = use_amp
         self.safeguard: Optional[RollbackWeightSafeguard] = safeguard
+        self.sync_cuda_timing: bool = bool(sync_cuda_timing)
+        self.flops_per_step: float = float(flops_per_step)
 
         epoch_step_params = inspect.signature(optimizer.epoch_step).parameters
         self._optimizer_accepts_train_metric: bool = (
@@ -363,6 +379,11 @@ class TrainingEngine:
             targets = batch.targets if hasattr(batch, "targets") else batch["targets"]
             self.optimizer.zero_grad()
 
+            sync_cuda = self.sync_cuda_timing and device.type == "cuda"
+            if sync_cuda:
+                torch.cuda.synchronize(device)
+            step_start = time.perf_counter()
+
             # Forward pass + differentiable reconstruction executed with optional AMP
             with torch.amp.autocast(
                 device_type="cuda",
@@ -391,6 +412,16 @@ class TrainingEngine:
 
             # Backward pass, gradient clipping, and weight update
             grad_norm = self.optimizer.step(loss, max_grad_norm=max_grad_norm)
+            if sync_cuda:
+                torch.cuda.synchronize(device)
+            train_seconds = time.perf_counter() - step_start
+
+            if hasattr(self.optimizer, "record_step_budget"):
+                self.optimizer.record_step_budget(
+                    train_seconds=train_seconds,
+                    flops=self.flops_per_step,
+                )
+
             if self.safeguard is not None:
                 post_step_reason = self.safeguard.check_step(
                     loss_val=loss_val,

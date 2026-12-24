@@ -38,7 +38,7 @@ Because this framework grew organically out of my actual day-to-day research nee
 - **Swappable models:**  
   Switch between different surrogate architectures like SMART or uPDEt-KNN — or plug in your own — in a single line.
 - **Flexible optimization:**  
-  Freely combine optimizers (such as `AdamW` or `Lion`) and learning rate schedulers (cosine, warmup, plateau) to match your experiment.
+  Freely combine optimizers (such as `AdamW` or `Lion`) with orthogonal staged learning rate scheduling (`SequentialLRScheduler` pairing `LRPolicy` × `Budget` across epochs, steps, pure wall-clock time, or FLOPs), composable/budget-aware `KillSwitch` guards, and opt-in rollback safeguards.
 - **Automated & hands-off runs:**  
   Keep long runs safe and effortless with automatic checkpointing, smart early-stopping guards, and YAML-driven parameter sweeps.
 - **Live & persistent telemetry:**  

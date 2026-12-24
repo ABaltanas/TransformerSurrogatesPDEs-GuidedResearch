@@ -1,26 +1,31 @@
-"""Composable dynamic learning rate schedulers and LR-reduction trigger strategies.
+"""Composable orthogonal LR policies, staged schedulers, and trigger strategies.
 
-Implements the Strategy + Composite pattern for adaptive learning rate scheduling:
+Implements the Strategy + Composite pattern for unit-agnostic learning rate
+scheduling:
 - ``LRReductionTrigger`` implementations evaluate epoch-level loss telemetry within
   the current constant-LR shelf and return ``True`` when the learning rate should
   be reduced (without mutating optimizer state).
 - ``CompositeLRReductionTrigger`` composes arbitrary trigger trees using eager
   ``"or"`` and ``"and"`` boolean semantics.
-- ``DynamicLRScheduler`` executes optional linear warmup followed by trigger-driven
-  multiplicative LR decay, cooldown handling, and full checkpoint serialization.
+- ``LRPolicy`` implementations define *what* curve or adaptive rule to apply
+  (``LinearLRPolicy``, ``CosineAnnealingPolicy``, ``ConstantLRPolicy``,
+  ``DynamicLRPolicy``), completely decoupled from ``torch.optim.lr_scheduler``.
+- ``LRSchedulerStage`` pairs one ``LRPolicy`` with one ``Budget``, and
+  ``SequentialLRScheduler`` chains an ordered sequence of stages.
 """
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 import math
 from typing import Any, Dict, List, Literal, Optional, Sequence
 
 import numpy as np
 from scipy import optimize
 from torch.optim import Optimizer as TorchOptimizer
-from torch.optim.lr_scheduler import LinearLR
 
-from src.training.interfaces import LRReductionTrigger
+from src.training.budgets import EpochBudget, IndefiniteBudget
+from src.training.interfaces import Budget, LRPolicy, LRReductionTrigger
 
 
 class PowerLawGainTrigger(LRReductionTrigger):
@@ -573,15 +578,595 @@ class CompositeLRReductionTrigger(LRReductionTrigger):
                     child.load_state_dict(child_state)
 
 
-class DynamicLRScheduler:
-    """Two-phase LR scheduler: optional linear warmup + composable ``LRReductionTrigger``.
+class StaticLRPolicy(LRPolicy, ABC):
+    """Abstract base class for deterministic curves parameterized by progress.
 
-    During the first ``warmup_epochs`` epochs, the learning rate ramps linearly from
-    ``start_factor * lr`` to ``lr`` using PyTorch's ``LinearLR`` while the dynamic
-    trigger remains inactive. From epoch ``warmup_epochs + 1`` onward, completed-epoch
-    metrics are evaluated by ``self.trigger``; whenever it fires, every optimizer
-    parameter group LR is multiplied by ``factor`` (clamped at ``min_lr``) and the
-    trigger shelf state is reset.
+    Subclasses define ``scale(progress)`` over normalized progress
+    ``p in [0.0, 1.0]``. Because curves depend only on dimensionless progress,
+    the same policy composes cleanly with epoch, step, wall-clock, or FLOPs
+    budgets.
+    """
+
+    def requires_finite_budget(self) -> bool:
+        """Return True because deterministic curves require a bounded budget."""
+        return True
+
+    @abstractmethod
+    def scale(self, progress: float) -> float:
+        """Return multiplicative LR scaling factor for normalized ``progress``.
+
+        Parameters
+        ----------
+        progress : float
+            Normalized stage progress clamped to ``[0.0, 1.0]``.
+
+        Returns
+        -------
+        float
+            Scalar multiplier applied to the stage baseline learning rates.
+        """
+        pass
+
+    def _compute_lrs(
+        self,
+        base_lrs: List[float],
+        progress: float,
+    ) -> List[float]:
+        """Compute scaled learning rates for all parameter groups."""
+        factor = self.scale(progress)
+        return [float(lr) * factor for lr in base_lrs]
+
+    def on_activate(
+        self,
+        base_lrs: List[float],
+        progress: float,
+    ) -> Optional[List[float]]:
+        """Apply the initial curve value at stage activation."""
+        return self._compute_lrs(base_lrs, progress)
+
+    def on_step(
+        self,
+        base_lrs: List[float],
+        current_lrs: List[float],
+        progress: float,
+    ) -> Optional[List[float]]:
+        """Evaluate the curve on step-granular budgets."""
+        del current_lrs
+        return self._compute_lrs(base_lrs, progress)
+
+    def on_epoch(
+        self,
+        base_lrs: List[float],
+        current_lrs: List[float],
+        progress: float,
+        val_loss: Optional[float] = None,
+        train_loss: Optional[float] = None,
+    ) -> Optional[List[float]]:
+        """Evaluate the curve at epoch boundaries."""
+        del current_lrs, val_loss, train_loss
+        return self._compute_lrs(base_lrs, progress)
+
+
+class LinearLRPolicy(StaticLRPolicy):
+    """Linear multiplicative LR ramp from ``start_factor`` to ``end_factor``.
+
+    Covers both linear warmup (e.g., ``start_factor=0.1, end_factor=1.0``) and
+    linear decay (e.g., ``start_factor=1.0, end_factor=0.0``) over any finite
+    ``Budget``.
+
+    Parameters
+    ----------
+    start_factor : float, default=0.1
+        Multiplicative LR factor at ``progress == 0.0`` (>= 0.0).
+    end_factor : float, default=1.0
+        Multiplicative LR factor at ``progress == 1.0`` (>= 0.0).
+
+    Raises
+    ------
+    ValueError
+        If ``start_factor < 0.0`` or ``end_factor < 0.0``.
+    """
+
+    def __init__(
+        self,
+        start_factor: float = 0.1,
+        end_factor: float = 1.0,
+    ) -> None:
+        if float(start_factor) < 0.0:
+            raise ValueError(f"start_factor must be >= 0.0, got {start_factor}")
+        if float(end_factor) < 0.0:
+            raise ValueError(f"end_factor must be >= 0.0, got {end_factor}")
+        self.start_factor: float = float(start_factor)
+        self.end_factor: float = float(end_factor)
+
+    def scale(self, progress: float) -> float:
+        """Linearly interpolate between ``start_factor`` and ``end_factor``."""
+        p = min(1.0, max(0.0, float(progress)))
+        return self.start_factor + (self.end_factor - self.start_factor) * p
+
+
+class CosineAnnealingPolicy(StaticLRPolicy):
+    """Unit-agnostic cosine annealing decay toward an absolute floor ``min_lr``.
+
+    Maps ``progress in [0.0, 1.0]`` smoothly from ``base_lr`` down to
+    ``min_lr`` using:
+
+        ``lr(p) = min_lr + 0.5 * (base_lr - min_lr) * (1 + cos(pi * p))``
+
+    Parameters
+    ----------
+    min_lr : float, default=0.0
+        Absolute minimum learning rate floor reached at ``progress == 1.0``
+        (must be >= 0.0).
+
+    Raises
+    ------
+    ValueError
+        If ``min_lr < 0.0``.
+    """
+
+    def __init__(self, min_lr: float = 0.0) -> None:
+        if float(min_lr) < 0.0:
+            raise ValueError(f"min_lr must be >= 0.0, got {min_lr}")
+        self.min_lr: float = float(min_lr)
+
+    def scale(self, progress: float) -> float:
+        """Return half-cosine decay factor in ``[0.0, 1.0]``."""
+        p = min(1.0, max(0.0, float(progress)))
+        return 0.5 * (1.0 + math.cos(math.pi * p))
+
+    def _compute_lrs(
+        self,
+        base_lrs: List[float],
+        progress: float,
+    ) -> List[float]:
+        """Interpolate each parameter group LR from ``base_lr`` to ``min_lr``."""
+        factor = self.scale(progress)
+        computed: List[float] = []
+        for base_lr in base_lrs:
+            base = float(base_lr)
+            if base >= self.min_lr:
+                computed.append(self.min_lr + (base - self.min_lr) * factor)
+            else:
+                computed.append(base)
+        return computed
+
+
+class ConstantLRPolicy(StaticLRPolicy):
+    """Identity policy maintaining constant learning rates (``scale = 1.0``).
+
+    Compatible with both finite budgets and ``IndefiniteBudget``.
+    """
+
+    def requires_finite_budget(self) -> bool:
+        """Return False because constant LR works on indefinite stages."""
+        return False
+
+    def scale(self, progress: float) -> float:
+        """Always return 1.0 regardless of progress."""
+        del progress
+        return 1.0
+
+
+class DynamicLRPolicy(LRPolicy):
+    """Adaptive LR policy driven by a composable ``LRReductionTrigger``.
+
+    Evaluates completed-epoch metrics through ``self.trigger`` without holding
+    any warmup scheduler or direct optimizer reference. Pairs naturally with
+    ``IndefiniteBudget`` (or any finite ``Budget``) inside ``LRSchedulerStage``.
+
+    Parameters
+    ----------
+    trigger : LRReductionTrigger
+        Single or composite trigger deciding when to reduce the learning rate.
+    factor : float, default=0.5
+        Multiplicative LR decay factor applied on each reduction, in ``(0, 1)``.
+    min_lr : float, default=0.0
+        Lower LR clamp. Set to ``0.0`` when paired with ``MinLRKillSwitch`` so the
+        LR can drop strictly below the stopping floor.
+    cooldown : int, default=0
+        Optional extra epochs after an LR reduction during which trigger
+        evaluation is paused (>= 0).
+    """
+
+    def __init__(
+        self,
+        trigger: LRReductionTrigger,
+        factor: float = 0.5,
+        min_lr: float = 0.0,
+        cooldown: int = 0,
+    ) -> None:
+        if not 0.0 < float(factor) < 1.0:
+            raise ValueError(f"factor must be in (0, 1), got {factor}")
+        if float(min_lr) < 0.0:
+            raise ValueError(f"min_lr must be >= 0.0, got {min_lr}")
+        if int(cooldown) < 0:
+            raise ValueError(f"cooldown must be >= 0, got {cooldown}")
+
+        self.trigger: LRReductionTrigger = trigger
+        self.factor: float = float(factor)
+        self.min_lr: float = float(min_lr)
+        self.cooldown: int = int(cooldown)
+
+        self.num_reductions: int = 0
+        self.cooldown_remaining: int = 0
+
+    def requires_finite_budget(self) -> bool:
+        """Return False because dynamic policies support indefinite stages."""
+        return False
+
+    def on_epoch(
+        self,
+        base_lrs: List[float],
+        current_lrs: List[float],
+        progress: float,
+        val_loss: Optional[float] = None,
+        train_loss: Optional[float] = None,
+    ) -> Optional[List[float]]:
+        """Evaluate ``self.trigger`` and reduce learning rates when it fires."""
+        del base_lrs, progress
+        if self.cooldown_remaining > 0:
+            self.cooldown_remaining -= 1
+            return None
+
+        if self.trigger.evaluate(val_loss, train_loss):
+            return self.force_reduce_lr(
+                current_lrs=current_lrs,
+                factor=self.factor,
+                reason="trigger",
+            )
+        return None
+
+    def force_reduce_lr(
+        self,
+        current_lrs: List[float],
+        factor: Optional[float] = None,
+        reason: str = "external",
+    ) -> List[float]:
+        """Multiply every learning rate by ``factor``, clamp, and reset shelf.
+
+        Parameters
+        ----------
+        current_lrs : List[float]
+            Currently active learning rates across parameter groups.
+        factor : Optional[float], default=None
+            Decay multiplier in ``(0, 1)``. Defaults to ``self.factor``.
+        reason : str, default="external"
+            Human-readable diagnostic source (e.g., ``"trigger"`` or ``"rollback"``).
+
+        Returns
+        -------
+        List[float]
+            Updated learning rates clamped at ``self.min_lr``.
+        """
+        del reason
+        decay = self.factor if factor is None else float(factor)
+        if not 0.0 < decay < 1.0:
+            raise ValueError(f"factor must be in (0, 1), got {decay}")
+
+        new_lrs = [max(self.min_lr, float(lr) * decay) for lr in current_lrs]
+        self.num_reductions += 1
+        self.reset_shelf()
+        return new_lrs
+
+    def reset_shelf(self) -> None:
+        """Reset trigger shelf state and restart post-drop cooldown."""
+        self.trigger.reset_shelf()
+        self.cooldown_remaining = self.cooldown
+
+    def on_lr_override(
+        self,
+        old_lr: float,
+        new_lr: float,
+        base_lrs: List[float],
+        reset_shelf: bool = True,
+    ) -> List[float]:
+        """Optionally reset shelf buffers and rescale stage baseline LRs."""
+        if reset_shelf:
+            self.reset_shelf()
+        return super().on_lr_override(
+            old_lr=old_lr,
+            new_lr=new_lr,
+            base_lrs=base_lrs,
+            reset_shelf=reset_shelf,
+        )
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return serializable policy and trigger state for checkpoint resume."""
+        return {
+            "num_reductions": self.num_reductions,
+            "cooldown_remaining": self.cooldown_remaining,
+            "trigger": self.trigger.state_dict(),
+        }
+
+    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        """Restore policy and trigger state from a checkpoint dictionary."""
+        self.num_reductions = int(state_dict.get("num_reductions", 0))
+        self.cooldown_remaining = int(state_dict.get("cooldown_remaining", 0))
+        trigger_state = state_dict.get("trigger")
+        if isinstance(trigger_state, dict):
+            self.trigger.load_state_dict(trigger_state)
+
+
+class LRSchedulerStage:
+    """Single scheduling phase pairing one ``LRPolicy`` with one ``Budget``.
+
+    Captures optimizer ``base_lrs`` lazily upon first activation so handoffs
+    between consecutive stages automatically inherit the active learning rate
+    (including any reduction caused by rollback safeguards).
+
+    Parameters
+    ----------
+    optimizer : TorchOptimizer
+        PyTorch optimizer whose parameter group learning rates are scheduled.
+    policy : LRPolicy
+        Learning rate curve or adaptive reduction policy for this stage.
+    budget : Budget
+        Duration/progress budget controlling when this stage terminates.
+
+    Raises
+    ------
+    ValueError
+        If ``policy.requires_finite_budget()`` is True and ``budget.is_finite()``
+        is False.
+    """
+
+    def __init__(
+        self,
+        optimizer: TorchOptimizer,
+        policy: LRPolicy,
+        budget: Budget,
+    ) -> None:
+        if policy.requires_finite_budget() and not budget.is_finite():
+            raise ValueError(
+                f"Policy {type(policy).__name__} requires a finite Budget, "
+                f"but received {type(budget).__name__}."
+            )
+        self.optimizer: TorchOptimizer = optimizer
+        self.policy: LRPolicy = policy
+        self.budget: Budget = budget
+        self.base_lrs: List[float] = []
+        self.started: bool = False
+
+    def _current_lrs(self) -> List[float]:
+        """Read current learning rates from all optimizer parameter groups."""
+        return [float(group["lr"]) for group in self.optimizer.param_groups]
+
+    def _apply_lrs(self, new_lrs: List[float]) -> None:
+        """Write updated learning rates across optimizer parameter groups."""
+        for group, lr in zip(self.optimizer.param_groups, new_lrs):
+            group["lr"] = float(lr)
+
+    def activate(self) -> None:
+        """Capture baseline learning rates and apply initial policy state once."""
+        if self.started:
+            return
+        self.base_lrs = self._current_lrs()
+        self.started = True
+        new_lrs = self.policy.on_activate(
+            base_lrs=self.base_lrs,
+            progress=self.budget.progress(),
+        )
+        if new_lrs is not None:
+            self._apply_lrs(new_lrs)
+
+    def record_step(self, train_seconds: float = 0.0, flops: float = 0.0) -> None:
+        """Record pure training telemetry on the stage budget."""
+        self.budget.record_step(train_seconds=train_seconds, flops=flops)
+
+    def step_batch(self) -> None:
+        """Update learning rates when the stage budget is step-granular."""
+        if not self.started:
+            self.activate()
+        if not self.budget.is_step_granular():
+            return
+        new_lrs = self.policy.on_step(
+            base_lrs=self.base_lrs,
+            current_lrs=self._current_lrs(),
+            progress=self.budget.progress(),
+        )
+        if new_lrs is not None:
+            self._apply_lrs(new_lrs)
+
+    def step_epoch(
+        self,
+        val_loss: Optional[float] = None,
+        train_loss: Optional[float] = None,
+    ) -> None:
+        """Advance epoch budget counter and evaluate the stage policy."""
+        if not self.started:
+            self.activate()
+        self.budget.record_epoch()
+        new_lrs = self.policy.on_epoch(
+            base_lrs=self.base_lrs,
+            current_lrs=self._current_lrs(),
+            progress=self.budget.progress(),
+            val_loss=val_loss,
+            train_loss=train_loss,
+        )
+        if new_lrs is not None:
+            self._apply_lrs(new_lrs)
+
+    def on_lr_override(
+        self,
+        old_lr: float,
+        new_lr: float,
+        reset_shelf: bool = True,
+    ) -> None:
+        """Delegate an external LR override (e.g., rollback) to the policy."""
+        if not self.started:
+            self.activate()
+        self.base_lrs = self.policy.on_lr_override(
+            old_lr=old_lr,
+            new_lr=new_lr,
+            base_lrs=self.base_lrs,
+            reset_shelf=reset_shelf,
+        )
+
+    def is_finished(self) -> bool:
+        """Return True once this stage's budget is exhausted."""
+        return self.budget.is_exhausted()
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return serializable stage state including policy and budget."""
+        return {
+            "base_lrs": list(self.base_lrs),
+            "started": self.started,
+            "policy": self.policy.state_dict(),
+            "budget": self.budget.state_dict(),
+        }
+
+    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        """Restore stage state, policy state, and budget counters."""
+        if "base_lrs" in state_dict and state_dict["base_lrs"] is not None:
+            self.base_lrs = [float(lr) for lr in state_dict["base_lrs"]]
+        if "started" in state_dict:
+            self.started = bool(state_dict["started"])
+        policy_state = state_dict.get("policy")
+        if isinstance(policy_state, dict):
+            self.policy.load_state_dict(policy_state)
+        budget_state = state_dict.get("budget")
+        if isinstance(budget_state, dict):
+            self.budget.load_state_dict(budget_state)
+
+
+class SequentialLRScheduler:
+    """Composite scheduler executing an ordered sequence of ``LRSchedulerStage``s.
+
+    Activates ``stages[0]`` upon construction, forwards telemetry/stepping hooks
+    to the currently active stage, and transitions automatically to the next
+    stage as soon as the active stage budget is exhausted.
+
+    Parameters
+    ----------
+    stages : Sequence[LRSchedulerStage]
+        Non-empty ordered sequence of scheduling stages.
+
+    Raises
+    ------
+    ValueError
+        If ``stages`` is empty.
+    """
+
+    def __init__(self, stages: Sequence[LRSchedulerStage]) -> None:
+        stage_list = list(stages)
+        if not stage_list:
+            raise ValueError("SequentialLRScheduler requires at least one stage.")
+        self.stages: List[LRSchedulerStage] = stage_list
+        self.active_stage_idx: int = 0
+        self._skip_next_epoch_step: bool = False
+        self.stages[0].activate()
+        self._advance_if_finished()
+
+    @property
+    def active_stage(self) -> LRSchedulerStage:
+        """Return the currently active ``LRSchedulerStage``."""
+        return self.stages[self.active_stage_idx]
+
+    def _advance_if_finished(self) -> None:
+        """Advance sequentially through any exhausted stages and activate next."""
+        while (
+            self.stages[self.active_stage_idx].is_finished()
+            and self.active_stage_idx + 1 < len(self.stages)
+        ):
+            self.active_stage_idx += 1
+            self.stages[self.active_stage_idx].activate()
+
+    def record_step(self, train_seconds: float = 0.0, flops: float = 0.0) -> None:
+        """Record pure training telemetry on the active stage budget."""
+        self._skip_next_epoch_step = False
+        self.active_stage.record_step(train_seconds=train_seconds, flops=flops)
+
+    def step_batch(self) -> None:
+        """Step the active stage if step-granular and handle stage handoffs."""
+        prev_idx = self.active_stage_idx
+        self.active_stage.step_batch()
+        self._advance_if_finished()
+        if (
+            self.active_stage_idx > prev_idx
+            and not self.active_stage.budget.is_step_granular()
+        ):
+            # Newly entered epoch-granular / indefinite stage has executed zero
+            # training steps in the current epoch; defer its first step_epoch()
+            # unless subsequent batches run in the same epoch (which clear this).
+            self._skip_next_epoch_step = True
+
+    def step_epoch(
+        self,
+        val_loss: Optional[float] = None,
+        train_loss: Optional[float] = None,
+    ) -> None:
+        """Step the active stage at an epoch boundary and handle stage handoffs."""
+        if self._skip_next_epoch_step:
+            self._skip_next_epoch_step = False
+            return
+        self.active_stage.step_epoch(val_loss=val_loss, train_loss=train_loss)
+        self._advance_if_finished()
+
+    def on_lr_override(
+        self,
+        old_lr: float,
+        new_lr: float,
+        reset_shelf: bool = True,
+    ) -> None:
+        """Forward an external LR override to the currently active stage."""
+        self.active_stage.on_lr_override(
+            old_lr=old_lr,
+            new_lr=new_lr,
+            reset_shelf=reset_shelf,
+        )
+
+    def is_finished(self) -> bool:
+        """Return True when the final stage budget is exhausted."""
+        return (
+            self.active_stage_idx == len(self.stages) - 1
+            and self.stages[-1].is_finished()
+        )
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return serializable composite scheduler state."""
+        return {
+            "active_stage_idx": self.active_stage_idx,
+            "skip_next_epoch_step": self._skip_next_epoch_step,
+            "stages": [stage.state_dict() for stage in self.stages],
+        }
+
+    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        """Restore active stage index and per-stage state dictionaries."""
+        stage_states = state_dict.get("stages")
+        if isinstance(stage_states, list):
+            if len(stage_states) != len(self.stages):
+                raise ValueError(
+                    f"Checkpoint contains {len(stage_states)} stage states, "
+                    f"but scheduler has {len(self.stages)} stages."
+                )
+            for stage, stage_state in zip(self.stages, stage_states):
+                if isinstance(stage_state, dict):
+                    stage.load_state_dict(stage_state)
+        if "active_stage_idx" in state_dict:
+            idx = int(state_dict["active_stage_idx"])
+            if not 0 <= idx < len(self.stages):
+                raise ValueError(
+                    f"active_stage_idx {idx} out of range for "
+                    f"{len(self.stages)} stages."
+                )
+            self.active_stage_idx = idx
+        self._skip_next_epoch_step = bool(state_dict.get("skip_next_epoch_step", False))
+
+
+def DynamicLRScheduler(
+    optimizer: TorchOptimizer,
+    trigger: LRReductionTrigger,
+    warmup_epochs: int = 30,
+    start_factor: float = 0.1,
+    factor: float = 0.5,
+    min_lr: float = 0.0,
+    cooldown: int = 0,
+) -> SequentialLRScheduler:
+    """Backward-compatible factory helper returning a ``SequentialLRScheduler``.
+
+    Builds an optional linear warmup stage (when ``warmup_epochs > 0``) followed
+    by an indefinite ``DynamicLRPolicy`` stage driven by ``trigger``.
 
     Parameters
     ----------
@@ -596,154 +1181,40 @@ class DynamicLRScheduler:
     factor : float, default=0.5
         Multiplicative LR decay factor applied on each reduction, in ``(0, 1)``.
     min_lr : float, default=0.0
-        Lower LR clamp. Set to ``0.0`` when paired with ``MinLRKillSwitch`` so the
-        LR can drop strictly below the stopping floor.
+        Lower LR clamp. Set to ``0.0`` when paired with ``MinLRKillSwitch``.
     cooldown : int, default=0
-        Optional extra epochs after an LR reduction during which trigger evaluation
-        is paused (>= 0).
+        Optional extra epochs after an LR reduction during which trigger
+        evaluation is paused (>= 0).
+
+    Returns
+    -------
+    SequentialLRScheduler
+        Configured one- or two-stage sequential scheduler.
     """
+    if int(warmup_epochs) < 0:
+        raise ValueError(f"warmup_epochs must be >= 0, got {warmup_epochs}")
+    if not 0.0 < float(start_factor) <= 1.0:
+        raise ValueError(f"start_factor must be in (0, 1], got {start_factor}")
 
-    def __init__(
-        self,
-        optimizer: TorchOptimizer,
-        trigger: LRReductionTrigger,
-        warmup_epochs: int = 30,
-        start_factor: float = 0.1,
-        factor: float = 0.5,
-        min_lr: float = 0.0,
-        cooldown: int = 0,
-    ) -> None:
-        if warmup_epochs < 0:
-            raise ValueError(f"warmup_epochs must be >= 0, got {warmup_epochs}")
-        if not 0.0 < start_factor <= 1.0:
-            raise ValueError(f"start_factor must be in (0, 1], got {start_factor}")
-        if not 0.0 < factor < 1.0:
-            raise ValueError(f"factor must be in (0, 1), got {factor}")
-        if min_lr < 0.0:
-            raise ValueError(f"min_lr must be >= 0.0, got {min_lr}")
-        if cooldown < 0:
-            raise ValueError(f"cooldown must be >= 0, got {cooldown}")
-
-        self.optimizer: TorchOptimizer = optimizer
-        self.trigger: LRReductionTrigger = trigger
-        self.warmup_epochs: int = int(warmup_epochs)
-        self.start_factor: float = float(start_factor)
-        self.factor: float = float(factor)
-        self.min_lr: float = float(min_lr)
-        self.cooldown: int = int(cooldown)
-
-        self.epochs_completed: int = 0
-        self.num_reductions: int = 0
-        self.cooldown_remaining: int = 0
-
-        self.warmup_scheduler: Optional[LinearLR] = (
-            LinearLR(
-                optimizer,
-                start_factor=self.start_factor,
-                total_iters=self.warmup_epochs,
+    stages: List[LRSchedulerStage] = []
+    if int(warmup_epochs) > 0:
+        stages.append(
+            LRSchedulerStage(
+                optimizer=optimizer,
+                policy=LinearLRPolicy(start_factor=start_factor, end_factor=1.0),
+                budget=EpochBudget(max_epochs=int(warmup_epochs)),
             )
-            if self.warmup_epochs > 0
-            else None
         )
-
-    def step(
-        self,
-        val_loss: Optional[float] = None,
-        train_loss: Optional[float] = None,
-    ) -> bool:
-        """Advance warmup or evaluate ``self.trigger`` for the completed epoch.
-
-        Parameters
-        ----------
-        val_loss : Optional[float], default=None
-            Validation loss for the completed epoch. Ignored during warmup.
-        train_loss : Optional[float], default=None
-            Optional training loss forwarded to ``self.trigger``.
-
-        Returns
-        -------
-        bool
-            True if the learning rate was reduced on this step, otherwise False.
-        """
-        self.epochs_completed += 1
-        if (
-            self.warmup_scheduler is not None
-            and self.epochs_completed <= self.warmup_epochs
-        ):
-            self.warmup_scheduler.step()
-            return False
-
-        if self.cooldown_remaining > 0:
-            self.cooldown_remaining -= 1
-            return False
-
-        if self.trigger.evaluate(val_loss, train_loss):
-            self.force_reduce_lr(factor=self.factor, reason="trigger")
-            return True
-
-        return False
-
-    def force_reduce_lr(
-        self,
-        factor: Optional[float] = None,
-        reason: str = "external",
-    ) -> float:
-        """Immediately multiply every parameter group LR by ``factor`` and reset shelf.
-
-        Parameters
-        ----------
-        factor : Optional[float], default=None
-            Decay multiplier in ``(0, 1)``. Defaults to ``self.factor``.
-        reason : str, default="external"
-            Human-readable diagnostic source (e.g. ``"trigger"`` or ``"rollback"``).
-
-        Returns
-        -------
-        float
-            Updated learning rate of the primary parameter group.
-        """
-        del reason
-        decay = self.factor if factor is None else float(factor)
-        if not 0.0 < decay < 1.0:
-            raise ValueError(f"factor must be in (0, 1), got {decay}")
-
-        for group in self.optimizer.param_groups:
-            old_lr = float(group["lr"])
-            group["lr"] = max(self.min_lr, old_lr * decay)
-
-        self.num_reductions += 1
-        self.reset_shelf()
-        return float(self.optimizer.param_groups[0]["lr"])
-
-    def reset_shelf(self) -> None:
-        """Reset trigger shelf state and restart post-drop cooldown."""
-        self.trigger.reset_shelf()
-        self.cooldown_remaining = self.cooldown
-
-    def state_dict(self) -> Dict[str, Any]:
-        """Return serializable scheduler and trigger state for checkpoint resume."""
-        return {
-            "epochs_completed": self.epochs_completed,
-            "num_reductions": self.num_reductions,
-            "cooldown_remaining": self.cooldown_remaining,
-            "warmup_epochs": self.warmup_epochs,
-            "warmup_scheduler": (
-                self.warmup_scheduler.state_dict()
-                if self.warmup_scheduler is not None
-                else None
+    stages.append(
+        LRSchedulerStage(
+            optimizer=optimizer,
+            policy=DynamicLRPolicy(
+                trigger=trigger,
+                factor=factor,
+                min_lr=min_lr,
+                cooldown=cooldown,
             ),
-            "trigger": self.trigger.state_dict(),
-        }
-
-    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
-        """Restore scheduler and trigger state from a checkpoint dictionary."""
-        self.epochs_completed = int(state_dict.get("epochs_completed", 0))
-        self.num_reductions = int(state_dict.get("num_reductions", 0))
-        self.cooldown_remaining = int(state_dict.get("cooldown_remaining", 0))
-        if (
-            self.warmup_scheduler is not None
-            and state_dict.get("warmup_scheduler") is not None
-        ):
-            self.warmup_scheduler.load_state_dict(state_dict["warmup_scheduler"])
-        if state_dict.get("trigger") is not None:
-            self.trigger.load_state_dict(state_dict["trigger"])
+            budget=IndefiniteBudget(),
+        )
+    )
+    return SequentialLRScheduler(stages=stages)

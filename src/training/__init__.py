@@ -7,6 +7,7 @@ execution telemetry.
 
 from src.training import (
     batch_loaders,
+    budgets,
     checkpoints,
     contracts,
     interfaces,
@@ -22,14 +23,23 @@ from src.training.batch_loaders import (
     StandardBatchLoader,
     SurfVolBatchLoader,
 )
+from src.training.budgets import (
+    EpochBudget,
+    FLOPsBudget,
+    IndefiniteBudget,
+    StepBudget,
+    WallClockBudget,
+)
 from src.training.checkpoints import TorchCheckpointHandler
 from src.training.contracts import SurfVolBatch
 from src.training.engine import TrainingEngine
 from src.training.interfaces import (
     BatchLoader,
+    Budget,
     CheckpointHandler,
     KillSwitch,
     LossEngine,
+    LRPolicy,
     LRReductionTrigger,
     ModelWrapper,
     Optimizer,
@@ -50,12 +60,14 @@ from src.training.optimizers import (
     CompositeKillSwitch,
     ConvergenceRateKillSwitch,
     EarlyStoppingKillSwitch,
+    FLOPsKillSwitch,
     Lion,
     MinLRKillSwitch,
     NaNOrDivergenceKillSwitch,
     OptimizerController,
     OptimizerFactory,
     StandardOptimizer,
+    WallClockKillSwitch,
 )
 from src.training.safeguards import (
     CompositeSafeguardPolicy,
@@ -66,10 +78,17 @@ from src.training.safeguards import (
 )
 from src.training.schedulers import (
     CompositeLRReductionTrigger,
+    ConstantLRPolicy,
+    CosineAnnealingPolicy,
+    DynamicLRPolicy,
     DynamicLRScheduler,
+    LinearLRPolicy,
+    LRSchedulerStage,
     OLSConvergenceTrigger,
     PlateauMetricTrigger,
     PowerLawGainTrigger,
+    SequentialLRScheduler,
+    StaticLRPolicy,
 )
 from src.training.wrappers.smart_wrapper import SMARTModelWrapper
 from src.training.wrappers.updet_wrapper import UPDEtModelWrapper
@@ -77,6 +96,7 @@ from src.training.wrappers.updet_wrapper import UPDEtModelWrapper
 __all__ = [
     # Role Submodules (IDE-discoverable namespaces)
     "batch_loaders",
+    "budgets",
     "checkpoints",
     "contracts",
     "interfaces",
@@ -94,6 +114,8 @@ __all__ = [
     "LossEngine",
     "Optimizer",
     "KillSwitch",
+    "Budget",
+    "LRPolicy",
     "LRReductionTrigger",
     "SafeguardPolicy",
     "CheckpointHandler",
@@ -118,8 +140,23 @@ __all__ = [
     "EarlyStoppingKillSwitch",
     "ConvergenceRateKillSwitch",
     "MinLRKillSwitch",
+    "WallClockKillSwitch",
+    "FLOPsKillSwitch",
     "CompositeKillSwitch",
-    # Dynamic LR Schedulers & Triggers
+    # Orthogonal Compute Budgets
+    "EpochBudget",
+    "StepBudget",
+    "WallClockBudget",
+    "FLOPsBudget",
+    "IndefiniteBudget",
+    # Staged LR Schedulers, Policies & Triggers
+    "SequentialLRScheduler",
+    "LRSchedulerStage",
+    "StaticLRPolicy",
+    "LinearLRPolicy",
+    "CosineAnnealingPolicy",
+    "ConstantLRPolicy",
+    "DynamicLRPolicy",
     "DynamicLRScheduler",
     "PowerLawGainTrigger",
     "PlateauMetricTrigger",

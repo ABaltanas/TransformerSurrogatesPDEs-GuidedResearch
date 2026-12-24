@@ -14,35 +14,50 @@ classDiagram
     TrainingEngine *-- TelemetryLogger
     TrainingEngine o-- "0..1" RollbackWeightSafeguard : "Optional Opt-In DI"
 
-    %% Factory + Bridge + Strategy (Optimizer subsystem)
+    %% Factory + Bridge + Orthogonal Strategy (Optimizer subsystem)
     OptimizerFactory ..> OptimizerController : "Assembles"
     OptimizerFactory ..> AdamW : "Instantiates"
     OptimizerFactory ..> Lion : "Instantiates"
-    OptimizerFactory ..> DynamicLRScheduler : "Instantiates"
+    OptimizerFactory ..> SequentialLRScheduler : "Chains Stages"
+    OptimizerFactory ..> LRSchedulerStage : "Instantiates"
+    OptimizerFactory ..> Budget : "Creates or Scales"
+    OptimizerFactory ..> LRPolicy : "Creates"
     Optimizer <|-- OptimizerController : Refined Abstraction
     Optimizer o-- TorchOptimizer : "Bridge (_optimizer)"
     TorchOptimizer <|-- AdamW
     TorchOptimizer <|-- Lion
-    OptimizerController o-- LRScheduler : "Strategy"
-    LRScheduler <|-- LinearLR
-    LRScheduler <|-- CosineAnnealingLR
-    LRScheduler <|-- ReduceLROnPlateau
-    LRScheduler <|-- SequentialLR
-    OptimizerController o-- DynamicLRScheduler : "Strategy"
-    OptimizerController o-- KillSwitch : "Strategy"
-    DynamicLRScheduler *-- LRReductionTrigger : "Strategy"
-    DynamicLRScheduler o-- "0..1" LinearLR : "Optional Warmup"
-    DynamicLRScheduler --> TorchOptimizer : "Updates LR"
+    OptimizerController o-- "0..1" SequentialLRScheduler : "Unified Schedule"
+    SequentialLRScheduler o-- "1..*" LRSchedulerStage : "Ordered Stages"
+    LRSchedulerStage *-- "1" LRPolicy : "Curve / Rule"
+    LRSchedulerStage *-- "1" Budget : "Stage Duration"
+    LRSchedulerStage --> TorchOptimizer : "Updates LR"
+    LRPolicy <|-- StaticLRPolicy
+    LRPolicy <|-- DynamicLRPolicy
+    StaticLRPolicy <|-- LinearLRPolicy
+    StaticLRPolicy <|-- CosineAnnealingPolicy
+    StaticLRPolicy <|-- ConstantLRPolicy
+    DynamicLRPolicy *-- "1" LRReductionTrigger : "Strategy"
     LRReductionTrigger <|-- PowerLawGainTrigger
     LRReductionTrigger <|-- PlateauMetricTrigger
     LRReductionTrigger <|-- OLSConvergenceTrigger
     LRReductionTrigger <|-- CompositeLRReductionTrigger
     CompositeLRReductionTrigger o-- "1..*" LRReductionTrigger : "AND / OR"
+    Budget <|-- EpochBudget
+    Budget <|-- StepBudget
+    Budget <|-- WallClockBudget
+    Budget <|-- FLOPsBudget
+    Budget <|-- IndefiniteBudget
+    OptimizerController o-- "0..1" KillSwitch : "Strategy"
     KillSwitch <|-- NaNOrDivergenceKillSwitch
     KillSwitch <|-- EarlyStoppingKillSwitch
     KillSwitch <|-- ConvergenceRateKillSwitch
     KillSwitch <|-- MinLRKillSwitch
+    KillSwitch <|-- WallClockKillSwitch
+    KillSwitch <|-- FLOPsKillSwitch
     KillSwitch <|-- CompositeKillSwitch
+    CompositeKillSwitch o-- "1..*" KillSwitch : "Aggregates"
+    WallClockKillSwitch *-- "1" WallClockBudget : "Internal Tracker"
+    FLOPsKillSwitch *-- "1" FLOPsBudget : "Internal Tracker"
 
     %% Anti-Explosion Rollback Safeguard (Opt-In Strategy + Composite)
     RollbackWeightSafeguard *-- SafeguardPolicy : "Strategy"
@@ -159,17 +174,66 @@ classDiagram
         +load_state_dict(state) void
     }
 
-    class DynamicLRScheduler {
+    class SequentialLRScheduler {
+        +List~LRSchedulerStage~ stages
+        +int active_stage_idx
+        +record_step(train_seconds, flops) void
+        +step_batch() void
+        +step_epoch(val_loss, train_loss) void
+        +on_lr_override(old_lr, new_lr, reset_shelf) void
+        +is_finished() bool
+        +state_dict() Dict~str, Any~
+        +load_state_dict(state_dict) void
+    }
+
+    class LRSchedulerStage {
         +TorchOptimizer optimizer
+        +LRPolicy policy
+        +Budget budget
+        +List~float~ base_lrs
+        +bool started
+        +record_step(train_seconds, flops) void
+        +step_batch() void
+        +step_epoch(val_loss, train_loss) void
+        +on_lr_override(old_lr, new_lr, reset_shelf) void
+        +is_finished() bool
+        +state_dict() Dict~str, Any~
+        +load_state_dict(state_dict) void
+    }
+
+    class LRPolicy {
+        <<Strategy Interface>>
+        +requires_finite_budget()* bool
+        +on_activate(base_lrs, progress) Optional~List~float~~
+        +on_step(base_lrs, current_lrs, progress) Optional~List~float~~
+        +on_epoch(base_lrs, current_lrs, progress, val_loss, train_loss) Optional~List~float~~
+        +on_lr_override(old_lr, new_lr, base_lrs, reset_shelf) List~float~
+        +state_dict() Dict~str, Any~
+        +load_state_dict(state) void
+    }
+
+    class Budget {
+        <<Strategy Interface>>
+        +is_finite()* bool
+        +is_step_granular()* bool
+        +progress()* float
+        +is_exhausted()* bool
+        +record_step(train_seconds, flops) void
+        +record_epoch() void
+        +scaled(ratio)* Budget
+        +state_dict() Dict~str, Any~
+        +load_state_dict(state) void
+    }
+
+    class DynamicLRPolicy {
         +LRReductionTrigger trigger
-        +Optional~LinearLR~ warmup_scheduler
-        +int warmup_epochs
-        +float start_factor
         +float factor
         +float min_lr
         +int cooldown
-        +step(val_loss, train_loss) bool
-        +force_reduce_lr(factor, reason) float
+        +int num_reductions
+        +int cooldown_remaining
+        +on_epoch(base_lrs, current_lrs, progress, val_loss, train_loss) Optional~List~float~~
+        +force_reduce_lr(current_lrs, factor, reason) List~float~
         +reset_shelf() void
         +state_dict() Dict~str, Any~
         +load_state_dict(state_dict) void

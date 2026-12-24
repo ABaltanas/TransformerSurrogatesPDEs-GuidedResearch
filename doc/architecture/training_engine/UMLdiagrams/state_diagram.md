@@ -24,7 +24,7 @@ stateDiagram-v2
             IngestionCollation --> ForwardExecution: DataLoader -> batch_loader._collate_batch
             ForwardExecution --> OutputReconstruction: optimizer.zero_grad & model_wrapper.forward
             OutputReconstruction --> LossEvaluation: batch_loader.reconstruct_predictions -> loss_engine.compute
-            LossEvaluation --> GradientOptimization: optimizer.step (backward, clip, KillSwitch.check_step)
+            LossEvaluation --> GradientOptimization: optimizer.step & record_step_budget (backward, clip, KillSwitch.check_step, step budgets)
             GradientOptimization --> LiveTelemetry: logger.update_batch
             LiveTelemetry --> IngestionCollation: Next batch
             LiveTelemetry --> [*]: Batches complete
@@ -39,7 +39,7 @@ stateDiagram-v2
             MetricAggregation --> [*]
         }
 
-        ValidationState --> LearningRateScheduling: optimizer.epoch_step (scheduler & KillSwitch.check_epoch)
+        ValidationState --> LearningRateScheduling: optimizer.epoch_step (SequentialLRScheduler & KillSwitch.check_epoch)
         LearningRateScheduling --> EpochTelemetryReporting: logger.end_epoch
         EpochTelemetryReporting --> CheckpointEvaluation: checkpointer.save
         CheckpointEvaluation --> EpochPreparation: Next epoch (epoch < total_epochs)

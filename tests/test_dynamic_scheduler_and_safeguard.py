@@ -47,10 +47,12 @@ from src.training.safeguards import (
 )
 from src.training.schedulers import (
     CompositeLRReductionTrigger,
+    DynamicLRPolicy,
     DynamicLRScheduler,
     OLSConvergenceTrigger,
     PlateauMetricTrigger,
     PowerLawGainTrigger,
+    SequentialLRScheduler,
 )
 
 
@@ -424,7 +426,10 @@ def test_dynamic_lr_scheduler_warmup_cooldown_and_resume_equivalence() -> None:
         lr2 = ctrl2.epoch_step(val)
         assert lr1 == pytest.approx(lr2)
 
-    assert sched1.num_reductions >= 1
+    assert isinstance(sched1, SequentialLRScheduler)
+    policy1 = sched1.stages[-1].policy
+    assert isinstance(policy1, DynamicLRPolicy)
+    assert policy1.num_reductions >= 1
     assert ctrl1.get_learning_rate() <= 5e-5 + 1e-12
 
 
@@ -451,8 +456,10 @@ def test_optimizer_factory_warmup_dynamic_with_min_lr_kill_switch() -> None:
         dynamic_trigger=trigger,
         lr_decay_factor=0.5,
     )
-    assert isinstance(ctrl.scheduler, DynamicLRScheduler)
-    assert ctrl.scheduler.min_lr == 0.0  # Unclamped so MinLRKillSwitch sees LR < 2.5e-5
+    assert isinstance(ctrl.scheduler, SequentialLRScheduler)
+    dyn_policy = ctrl.scheduler.stages[-1].policy
+    assert isinstance(dyn_policy, DynamicLRPolicy)
+    assert dyn_policy.min_lr == 0.0  # Unclamped so MinLRKillSwitch sees LR < 2.5e-5
 
     # Warmup (2 epochs) -> LR reaches 1e-4
     ctrl.epoch_step(1.0)

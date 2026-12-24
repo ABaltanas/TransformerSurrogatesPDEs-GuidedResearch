@@ -331,6 +331,245 @@ class KillSwitch(ABC):
         del state
 
 
+class Budget(ABC):
+    """Strategy interface measuring compute duration and normalized progress.
+
+    Concrete budgets track epochs, optimizer steps, pure training wall-clock
+    seconds, cumulative FLOPs, or unbounded execution (``IndefiniteBudget``).
+    Budgets are consumed orthogonally by ``LRSchedulerStage`` and reused
+    internally by ``WallClockKillSwitch`` and ``FLOPsKillSwitch``.
+    """
+
+    @abstractmethod
+    def is_finite(self) -> bool:
+        """Return True if this budget has a finite upper bound.
+
+        Returns
+        -------
+        bool
+            True for finite budgets; False for ``IndefiniteBudget``.
+        """
+        pass
+
+    @abstractmethod
+    def is_step_granular(self) -> bool:
+        """Return True if progress advances on every optimizer step.
+
+        Returns
+        -------
+        bool
+            True for step-, wall-clock-, and FLOPs-based budgets; False for
+            epoch-granular or indefinite budgets.
+        """
+        pass
+
+    @abstractmethod
+    def progress(self) -> float:
+        """Return normalized elapsed progress clamped to ``[0.0, 1.0]``.
+
+        Returns
+        -------
+        float
+            Fraction of budget consumed in ``[0.0, 1.0]`` (``0.0`` for
+            ``IndefiniteBudget``).
+        """
+        pass
+
+    @abstractmethod
+    def is_exhausted(self) -> bool:
+        """Return True once the budget capacity has been fully consumed.
+
+        Returns
+        -------
+        bool
+            True if the budget limit (and any minimum step floor) is reached.
+        """
+        pass
+
+    def record_step(self, train_seconds: float = 0.0, flops: float = 0.0) -> None:
+        """Record pure training telemetry for one completed optimizer step.
+
+        Parameters
+        ----------
+        train_seconds : float, default=0.0
+            Pure training elapsed seconds for the step (excluding I/O and
+            validation).
+        flops : float, default=0.0
+            Floating-point operations executed during the step.
+        """
+        del train_seconds, flops
+
+    def record_epoch(self) -> None:
+        """Record one completed training epoch."""
+
+    @abstractmethod
+    def scaled(self, ratio: float) -> "Budget":
+        """Return a new, zero-elapsed independent budget scaled by ``ratio``.
+
+        Parameters
+        ----------
+        ratio : float
+            Positive multiplicative scaling factor (> 0.0).
+
+        Returns
+        -------
+        Budget
+            Independent budget instance of the same concrete type with fresh
+            elapsed counters.
+        """
+        pass
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return serializable internal state for checkpoint persistence."""
+        return {}
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        """Restore internal state from a checkpoint payload."""
+        del state
+
+
+class LRPolicy(ABC):
+    """Strategy interface defining learning rate curves or adaptive rules.
+
+    Orthogonal to ``Budget``: static policies map normalized progress
+    ``p in [0.0, 1.0]`` to learning rates, while dynamic policies evaluate
+    epoch-level loss telemetry via an ``LRReductionTrigger``.
+    """
+
+    @abstractmethod
+    def requires_finite_budget(self) -> bool:
+        """Return True if this policy requires a finite ``Budget``.
+
+        Returns
+        -------
+        bool
+            True for bounded curves (e.g., linear warmup, cosine annealing);
+            False for constant or trigger-driven adaptive policies.
+        """
+        pass
+
+    def on_activate(
+        self,
+        base_lrs: List[float],
+        progress: float,
+    ) -> Optional[List[float]]:
+        """Optionally compute initial learning rates when a stage activates.
+
+        Parameters
+        ----------
+        base_lrs : List[float]
+            Baseline learning rates captured across parameter groups upon stage
+            activation.
+        progress : float
+            Normalized stage budget progress in ``[0.0, 1.0]``.
+
+        Returns
+        -------
+        Optional[List[float]]
+            Replacement learning rates per parameter group, or None to keep
+            current optimizer learning rates unchanged.
+        """
+        del base_lrs, progress
+        return None
+
+    def on_step(
+        self,
+        base_lrs: List[float],
+        current_lrs: List[float],
+        progress: float,
+    ) -> Optional[List[float]]:
+        """Optionally compute updated learning rates on a step-granular tick.
+
+        Parameters
+        ----------
+        base_lrs : List[float]
+            Baseline learning rates captured when the owning stage activated.
+        current_lrs : List[float]
+            Currently active learning rates across parameter groups.
+        progress : float
+            Normalized stage budget progress in ``[0.0, 1.0]``.
+
+        Returns
+        -------
+        Optional[List[float]]
+            Replacement learning rates per parameter group, or None to leave
+            learning rates unchanged.
+        """
+        del base_lrs, current_lrs, progress
+        return None
+
+    def on_epoch(
+        self,
+        base_lrs: List[float],
+        current_lrs: List[float],
+        progress: float,
+        val_loss: Optional[float] = None,
+        train_loss: Optional[float] = None,
+    ) -> Optional[List[float]]:
+        """Optionally compute updated learning rates at an epoch boundary.
+
+        Parameters
+        ----------
+        base_lrs : List[float]
+            Baseline learning rates captured when the owning stage activated.
+        current_lrs : List[float]
+            Currently active learning rates across parameter groups.
+        progress : float
+            Normalized stage budget progress in ``[0.0, 1.0]``.
+        val_loss : Optional[float], default=None
+            Validation loss for the completed epoch.
+        train_loss : Optional[float], default=None
+            Optional training loss for the completed epoch.
+
+        Returns
+        -------
+        Optional[List[float]]
+            Replacement learning rates per parameter group, or None to leave
+            learning rates unchanged.
+        """
+        del base_lrs, current_lrs, progress, val_loss, train_loss
+        return None
+
+    def on_lr_override(
+        self,
+        old_lr: float,
+        new_lr: float,
+        base_lrs: List[float],
+        reset_shelf: bool = True,
+    ) -> List[float]:
+        """Adjust stage ``base_lrs`` after an external LR override (e.g., rollback).
+
+        Parameters
+        ----------
+        old_lr : float
+            Primary parameter group learning rate prior to the override.
+        new_lr : float
+            Replacement primary parameter group learning rate (>= 0.0).
+        base_lrs : List[float]
+            Current baseline learning rates stored by the active stage.
+        reset_shelf : bool, default=True
+            Whether adaptive policies should clear shelf buffers after override.
+
+        Returns
+        -------
+        List[float]
+            Updated baseline learning rates to persist in the active stage.
+        """
+        del reset_shelf
+        if old_lr > 0.0:
+            scale = float(new_lr) / float(old_lr)
+            return [float(lr) * scale for lr in base_lrs]
+        return [float(new_lr) for _ in base_lrs]
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return serializable internal state for checkpoint persistence."""
+        return {}
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        """Restore internal state from a checkpoint payload."""
+        del state
+
+
 class LRReductionTrigger(ABC):
     """Strategy interface deciding when a dynamic LR scheduler should reduce LR.
 

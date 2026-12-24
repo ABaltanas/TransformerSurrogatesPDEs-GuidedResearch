@@ -41,6 +41,9 @@ sequenceDiagram
             Note over Optimizer: backward(), clip_grad_norm_, step(), KillSwitch.check_step()
             Optimizer-->>Engine: grad_norm
 
+            Engine->>Optimizer: record_step_budget(train_seconds, flops)
+            Note over Optimizer: Update step-granular Budget & budget KillSwitches
+
             Engine->>Logger: update_batch(batch_idx, loss_val, lr)
         end
 
@@ -52,10 +55,10 @@ sequenceDiagram
             Engine->>LossEngine: compute(val_preds, val_batch.targets, val_batch)
         end
 
-        Engine->>Optimizer: epoch_step(val_loss_total)
-        Note over Optimizer: Update LR scheduler & KillSwitch.check_epoch()
+        Engine->>Optimizer: epoch_step(val_loss_total, train_loss_total)
+        Note over Optimizer: Step SequentialLRScheduler & KillSwitch.check_epoch()
 
-        alt KillSwitch raises StopIteration (Early Stop / Convergence Rate)
+        alt KillSwitch raises StopIteration (Early Stop / Convergence / MinLR / WallClock / FLOPs)
             Engine->>Checkpointer: save(epoch, model, val_metrics, is_best)
             Note over Engine: Log early stop & break loop
         else Continue Training

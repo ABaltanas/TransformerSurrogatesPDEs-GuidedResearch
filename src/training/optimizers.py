@@ -2,19 +2,28 @@
 
 import math
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
 import torch
 import torch.nn as nn
 from torch.optim import AdamW, Optimizer as TorchOptimizer
-from torch.optim.lr_scheduler import (
-    CosineAnnealingLR,
-    LinearLR,
-    LRScheduler,
-    ReduceLROnPlateau,
-    SequentialLR,
-)
 
-from src.training.interfaces import KillSwitch, LRReductionTrigger, Optimizer
-from src.training.schedulers import DynamicLRScheduler, PowerLawGainTrigger
+from src.training.budgets import (
+    EpochBudget,
+    FLOPsBudget,
+    IndefiniteBudget,
+    WallClockBudget,
+)
+from src.training.interfaces import Budget, KillSwitch, LRReductionTrigger, Optimizer
+from src.training.schedulers import (
+    ConstantLRPolicy,
+    CosineAnnealingPolicy,
+    DynamicLRPolicy,
+    LinearLRPolicy,
+    LRSchedulerStage,
+    PlateauMetricTrigger,
+    PowerLawGainTrigger,
+    SequentialLRScheduler,
+)
 
 
 class Lion(TorchOptimizer):
@@ -466,6 +475,123 @@ class MinLRKillSwitch(KillSwitch):
             self.min_lr = float(state["min_lr"])
 
 
+class WallClockKillSwitch(KillSwitch):
+    """Stopping strategy halting training at epoch end after a time budget.
+
+    Internally composes a ``WallClockBudget`` so time accumulation and
+    checkpoint serialization reuse the exact same logic as staged schedulers.
+
+    Parameters
+    ----------
+    max_train_seconds : float
+        Maximum accumulated pure training seconds (must be > 0.0).
+    """
+
+    def __init__(self, max_train_seconds: float) -> None:
+        self._budget: WallClockBudget = WallClockBudget(
+            max_train_seconds=max_train_seconds,
+        )
+        self.max_train_seconds: float = self._budget.max_train_seconds
+
+    def record_step(self, train_seconds: float = 0.0, flops: float = 0.0) -> None:
+        """Accumulate pure training time for one completed optimizer step."""
+        self._budget.record_step(train_seconds=train_seconds, flops=flops)
+
+    def elapsed_seconds(self) -> float:
+        """Return total accumulated pure training seconds."""
+        return self._budget.elapsed_train_seconds
+
+    def check_step(self, loss_val: float, grad_norm: float) -> bool:
+        """Step check: wall-clock stopping triggers cleanly at epoch boundaries."""
+        del loss_val, grad_norm
+        return False
+
+    def check_epoch(self, metric_val: Optional[float]) -> bool:
+        """Raise ``StopIteration`` when accumulated training time hits budget."""
+        del metric_val
+        if self._budget.is_exhausted():
+            raise StopIteration(
+                "WallClockKillSwitch triggered: elapsed training time "
+                f"{self._budget.elapsed_train_seconds:.2f}s reached budget "
+                f"{self.max_train_seconds:.2f}s."
+            )
+        return False
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return serializable internal budget state."""
+        return {"budget": self._budget.state_dict()}
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        """Restore internal budget state from a checkpoint payload."""
+        budget_state = state.get("budget")
+        if isinstance(budget_state, dict):
+            self._budget.load_state_dict(budget_state)
+            self.max_train_seconds = self._budget.max_train_seconds
+
+
+class FLOPsKillSwitch(KillSwitch):
+    """Stopping strategy halting training at epoch end after a FLOPs budget.
+
+    Internally composes a ``FLOPsBudget`` so FLOPs accumulation and checkpoint
+    serialization reuse the exact same logic as staged schedulers.
+
+    Parameters
+    ----------
+    max_flops : float
+        Maximum cumulative FLOPs capacity (must be > 0.0).
+    flops_per_step : float, default=0.0
+        Fallback per-step FLOPs estimate when ``record_step`` receives 0.0.
+    """
+
+    def __init__(
+        self,
+        max_flops: float,
+        flops_per_step: float = 0.0,
+    ) -> None:
+        self._budget: FLOPsBudget = FLOPsBudget(
+            max_flops=max_flops,
+            flops_per_step=flops_per_step,
+        )
+        self.max_flops: float = self._budget.max_flops
+        self.flops_per_step: float = self._budget.flops_per_step
+
+    def record_step(self, train_seconds: float = 0.0, flops: float = 0.0) -> None:
+        """Accumulate FLOPs for one completed optimizer step."""
+        self._budget.record_step(train_seconds=train_seconds, flops=flops)
+
+    def cumulative_flops(self) -> float:
+        """Return total accumulated floating-point operations."""
+        return self._budget.cumulative_flops
+
+    def check_step(self, loss_val: float, grad_norm: float) -> bool:
+        """Step check: FLOPs stopping triggers cleanly at epoch boundaries."""
+        del loss_val, grad_norm
+        return False
+
+    def check_epoch(self, metric_val: Optional[float]) -> bool:
+        """Raise ``StopIteration`` when cumulative FLOPs reach budget."""
+        del metric_val
+        if self._budget.is_exhausted():
+            raise StopIteration(
+                "FLOPsKillSwitch triggered: cumulative FLOPs "
+                f"{self._budget.cumulative_flops:.4e} reached budget "
+                f"{self.max_flops:.4e}."
+            )
+        return False
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return serializable internal budget state."""
+        return {"budget": self._budget.state_dict()}
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        """Restore internal budget state from a checkpoint payload."""
+        budget_state = state.get("budget")
+        if isinstance(budget_state, dict):
+            self._budget.load_state_dict(budget_state)
+            self.max_flops = self._budget.max_flops
+            self.flops_per_step = self._budget.flops_per_step
+
+
 class CompositeKillSwitch(KillSwitch):
     """Composite safety strategy evaluating multiple KillSwitch strategies sequentially.
 
@@ -483,6 +609,12 @@ class CompositeKillSwitch(KillSwitch):
         for ks in self.kill_switches:
             if hasattr(ks, "bind_lr_getter"):
                 ks.bind_lr_getter(lr_getter)
+
+    def record_step(self, train_seconds: float = 0.0, flops: float = 0.0) -> None:
+        """Forward per-step compute telemetry to budget-tracking child switches."""
+        for ks in self.kill_switches:
+            if hasattr(ks, "record_step"):
+                ks.record_step(train_seconds=train_seconds, flops=flops)
 
     def check_step(self, loss_val: float, grad_norm: float) -> bool:
         """Evaluate check_step across all registered kill switches."""
@@ -520,6 +652,47 @@ def _contains_min_lr_kill_switch(kill_switch: Optional[KillSwitch]) -> bool:
     return False
 
 
+def _collect_budget_kill_switches(
+    kill_switch: Optional[KillSwitch],
+) -> List[KillSwitch]:
+    """Recursively collect ``WallClockKillSwitch`` and ``FLOPsKillSwitch`` instances."""
+    if kill_switch is None:
+        return []
+    if isinstance(kill_switch, (WallClockKillSwitch, FLOPsKillSwitch)):
+        return [kill_switch]
+    if isinstance(kill_switch, CompositeKillSwitch):
+        found: List[KillSwitch] = []
+        for child in kill_switch.kill_switches:
+            found.extend(_collect_budget_kill_switches(child))
+        return found
+    return []
+
+
+def _extract_kill_switch_budget(
+    kill_switch: Optional[KillSwitch],
+) -> Optional[Budget]:
+    """Extract an independent zero-elapsed copy of a unique budget kill switch.
+
+    Raises
+    ------
+    ValueError
+        If multiple distinct budget kill switches are attached simultaneously.
+    """
+    matches = _collect_budget_kill_switches(kill_switch)
+    if not matches:
+        return None
+    if len(matches) > 1:
+        names = ", ".join(type(ks).__name__ for ks in matches)
+        raise ValueError(
+            "Multiple budget kill switches found "
+            f"({names}); specify total_budget or warmup_budget explicitly."
+        )
+    ks = matches[0]
+    if isinstance(ks, (WallClockKillSwitch, FLOPsKillSwitch)):
+        return ks._budget.scaled(1.0)
+    return None
+
+
 class OptimizerController(Optimizer):
     """Bridge Abstraction managing parameter updates, schedules, and health strategies.
 
@@ -531,8 +704,8 @@ class OptimizerController(Optimizer):
     ----------
     optimizer : TorchOptimizer
         Underlying PyTorch optimizer instance (e.g. AdamW, Lion).
-    scheduler : Optional[Any], default=None
-        Learning rate scheduler strategy. If None, learning rate remains constant.
+    scheduler : Optional[SequentialLRScheduler], default=None
+        Unified staged learning rate scheduler. If None, learning rate remains constant.
     kill_switch : Optional[KillSwitch], default=None
         Health and safety strategy (divergence check, early stopping). If None, training runs uninhibited.
     parameters : Optional[Iterable[nn.Parameter]], default=None
@@ -546,7 +719,7 @@ class OptimizerController(Optimizer):
     def __init__(
         self,
         optimizer: TorchOptimizer,
-        scheduler: Optional[Any] = None,
+        scheduler: Optional[SequentialLRScheduler] = None,
         kill_switch: Optional[KillSwitch] = None,
         parameters: Optional[Iterable[nn.Parameter]] = None,
         use_amp: bool = False,
@@ -631,7 +804,35 @@ class OptimizerController(Optimizer):
 
             self._optimizer.step()
 
+        if self.scheduler is not None:
+            self.scheduler.step_batch()
+
         return grad_norm
+
+    def record_step_budget(
+        self,
+        train_seconds: float = 0.0,
+        flops: float = 0.0,
+    ) -> None:
+        """Record pure training telemetry on both scheduler and kill switch.
+
+        Immediately re-evaluates step-granular scheduling after updating the
+        budget counters so stage transitions and LR curves reflect the step
+        just executed with zero lag.
+
+        Parameters
+        ----------
+        train_seconds : float, default=0.0
+            Pure training elapsed seconds for the completed optimizer step.
+        flops : float, default=0.0
+            Floating-point operations executed during the step (0.0 falls back
+            to any configured ``flops_per_step`` estimate on ``FLOPsBudget``).
+        """
+        if self.scheduler is not None:
+            self.scheduler.record_step(train_seconds=train_seconds, flops=flops)
+            self.scheduler.step_batch()
+        if self.kill_switch is not None and hasattr(self.kill_switch, "record_step"):
+            self.kill_switch.record_step(train_seconds=train_seconds, flops=flops)
 
     def epoch_step(
         self,
@@ -645,7 +846,7 @@ class OptimizerController(Optimizer):
         metric : Optional[float], default=None
             Validation metric for adaptive schedulers or epoch health checks.
         train_metric : Optional[float], default=None
-            Optional training loss forwarded to ``DynamicLRScheduler``.
+            Optional training loss forwarded to the active scheduler stage.
 
         Returns
         -------
@@ -653,13 +854,7 @@ class OptimizerController(Optimizer):
             Updated active learning rate.
         """
         if self.scheduler is not None:
-            if isinstance(self.scheduler, DynamicLRScheduler):
-                self.scheduler.step(val_loss=metric, train_loss=train_metric)
-            elif isinstance(self.scheduler, ReduceLROnPlateau):
-                if metric is not None:
-                    self.scheduler.step(metric)
-            else:
-                self.scheduler.step()
+            self.scheduler.step_epoch(val_loss=metric, train_loss=train_metric)
 
         if self.kill_switch is not None:
             self.kill_switch.check_epoch(metric)
@@ -731,12 +926,13 @@ class OptimizerController(Optimizer):
             and self.scheduler is not None
         ):
             self.scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
-        elif step_scheduler_to_epoch is not None and step_scheduler_to_epoch > 0 and self.scheduler is not None:
-            import warnings
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                for _ in range(step_scheduler_to_epoch):
-                    self.scheduler.step()
+        elif (
+            step_scheduler_to_epoch is not None
+            and step_scheduler_to_epoch > 0
+            and self.scheduler is not None
+        ):
+            for _ in range(step_scheduler_to_epoch):
+                self.scheduler.step_epoch()
 
         if (
             "kill_switch_state_dict" in checkpoint
@@ -808,19 +1004,11 @@ class OptimizerController(Optimizer):
             group["lr"] = target_lr
 
         if self.scheduler is not None:
-            if (
-                isinstance(self.scheduler, DynamicLRScheduler)
-                and self.scheduler.warmup_scheduler is not None
-                and self.scheduler.epochs_completed < self.scheduler.warmup_epochs
-                and old_lr > 0.0
-            ):
-                scale = target_lr / old_lr
-                self.scheduler.warmup_scheduler.base_lrs = [
-                    float(base_lr) * scale
-                    for base_lr in self.scheduler.warmup_scheduler.base_lrs
-                ]
-            if reset_scheduler_shelf and hasattr(self.scheduler, "reset_shelf"):
-                self.scheduler.reset_shelf()
+            self.scheduler.on_lr_override(
+                old_lr=old_lr,
+                new_lr=target_lr,
+                reset_shelf=reset_scheduler_shelf,
+            )
 
         return self.get_learning_rate()
 
@@ -852,26 +1040,30 @@ class OptimizerFactory:
         lr_decay_factor: float = 0.5,
         dynamic_cooldown: int = 0,
         allow_below_min_lr: bool = False,
-    ) -> Optional[Any]:
-        """Construct learning rate scheduler strategy.
+        total_budget: Optional[Budget] = None,
+        warmup_budget: Optional[Budget] = None,
+        warmup_budget_ratio: Optional[float] = None,
+        kill_switch: Optional[KillSwitch] = None,
+    ) -> Optional[SequentialLRScheduler]:
+        """Construct a unified ``SequentialLRScheduler`` from orthogonal stages.
 
         Parameters
         ----------
         optimizer : TorchOptimizer
             Configured PyTorch optimizer instance.
         scheduler_type : Optional[str]
-            Scheduler type: ``'cosine'``, ``'plateau'``, ``'warmup_cosine'``,
-            ``'warmup_dynamic'``, ``'dynamic'``, or ``None``.
+            Scheduler type: ``'cosine'``, ``'constant'``, ``'plateau'``,
+            ``'warmup_cosine'``, ``'warmup_dynamic'``, ``'dynamic'``, or ``None``.
         epochs : int
-            Total training epochs.
+            Total training epochs (used when no explicit/derived budget is given).
         min_lr : float
             Minimum learning rate floor.
         warmup_ratio : float, default=0.1
-            Fraction of total epochs dedicated to linear warmup when
-            ``warmup_epochs`` is not explicitly provided.
+            Legacy fraction of total epochs dedicated to linear warmup when
+            ``warmup_epochs``, ``warmup_budget``, and ``warmup_budget_ratio``
+            are omitted.
         warmup_epochs : Optional[int], default=None
-            Explicit number of linear warmup epochs. Overrides ``warmup_ratio``
-            for ``'warmup_cosine'`` and ``'warmup_dynamic'``.
+            Explicit number of linear warmup epochs. Overrides ``warmup_ratio``.
         dynamic_trigger : Optional[LRReductionTrigger], default=None
             Trigger strategy for ``'warmup_dynamic'`` or ``'dynamic'``. Defaults
             to ``PowerLawGainTrigger()`` when omitted.
@@ -879,77 +1071,219 @@ class OptimizerFactory:
             Multiplicative LR reduction factor for ``'plateau'``, ``'dynamic'``,
             and ``'warmup_dynamic'``.
         dynamic_cooldown : int, default=0
-            Post-reduction cooldown epochs for ``DynamicLRScheduler``.
+            Post-reduction cooldown epochs for ``DynamicLRPolicy``.
         allow_below_min_lr : bool, default=False
-            When True, sets ``DynamicLRScheduler(min_lr=0.0)`` so an external
+            When True, sets ``DynamicLRPolicy(min_lr=0.0)`` so an external
             ``MinLRKillSwitch`` can detect when LR drops below ``min_lr``.
+        total_budget : Optional[Budget], default=None
+            Optional total compute budget for the schedule.
+        warmup_budget : Optional[Budget], default=None
+            Optional explicit budget for the warmup stage.
+        warmup_budget_ratio : Optional[float], default=None
+            Optional fraction in ``(0, 1)`` used with ``Budget.scaled(...)`` to
+            derive warmup (and remaining cosine) budgets from ``total_budget`` or
+            an attached budget ``KillSwitch``.
+        kill_switch : Optional[KillSwitch], default=None
+            Optional kill switch inspected to derive a budget when
+            ``total_budget`` is omitted and ``warmup_budget_ratio`` is given.
 
         Returns
         -------
-        Optional[Any]
-            The configured scheduler instance or None.
+        Optional[SequentialLRScheduler]
+            Configured staged scheduler instance, or None when disabled.
         """
         if scheduler_type is None:
             return None
-        elif scheduler_type == "cosine":
-            return CosineAnnealingLR(optimizer, T_max=epochs, eta_min=min_lr)
-        elif scheduler_type == "plateau":
-            return ReduceLROnPlateau(
-                optimizer,
-                mode="min",
-                factor=lr_decay_factor,
-                patience=10,
-                min_lr=min_lr,
-            )
-        elif scheduler_type == "warmup_cosine":
-            eff_warmup = (
-                int(warmup_epochs)
-                if warmup_epochs is not None
-                else max(1, int(epochs * warmup_ratio))
-            )
-            if eff_warmup >= epochs:
-                eff_warmup = max(1, epochs - 1)
-            eff_warmup = max(1, eff_warmup)
-            cosine_epochs = max(1, epochs - eff_warmup)
 
-            warmup_sched = LinearLR(
-                optimizer, start_factor=0.1, total_iters=eff_warmup
+        if warmup_budget_ratio is not None and not 0.0 < float(warmup_budget_ratio) < 1.0:
+            raise ValueError(
+                f"warmup_budget_ratio must be in (0, 1), got {warmup_budget_ratio}"
             )
-            cosine_sched = CosineAnnealingLR(
-                optimizer, T_max=cosine_epochs, eta_min=min_lr
+
+        derived_ks_budget = (
+            _extract_kill_switch_budget(kill_switch)
+            if total_budget is None
+            else None
+        )
+        eff_total_budget: Optional[Budget] = (
+            total_budget.scaled(1.0)
+            if total_budget is not None
+            else derived_ks_budget
+        )
+
+        if scheduler_type == "cosine":
+            stage_budget = (
+                eff_total_budget
+                if eff_total_budget is not None
+                else EpochBudget(max_epochs=epochs)
             )
-            return SequentialLR(
-                optimizer,
-                schedulers=[warmup_sched, cosine_sched],
-                milestones=[eff_warmup],
+            return SequentialLRScheduler(
+                stages=[
+                    LRSchedulerStage(
+                        optimizer=optimizer,
+                        policy=CosineAnnealingPolicy(min_lr=min_lr),
+                        budget=stage_budget,
+                    )
+                ]
             )
-        elif scheduler_type in ("warmup_dynamic", "dynamic"):
-            if scheduler_type == "dynamic":
-                eff_warmup = 0
-            elif warmup_epochs is not None:
-                eff_warmup = max(0, int(warmup_epochs))
+
+        if scheduler_type == "constant":
+            stage_budget = (
+                eff_total_budget
+                if eff_total_budget is not None
+                else IndefiniteBudget()
+            )
+            return SequentialLRScheduler(
+                stages=[
+                    LRSchedulerStage(
+                        optimizer=optimizer,
+                        policy=ConstantLRPolicy(),
+                        budget=stage_budget,
+                    )
+                ]
+            )
+
+        if scheduler_type == "plateau":
+            sched_min_lr = 0.0 if allow_below_min_lr else float(min_lr)
+            return SequentialLRScheduler(
+                stages=[
+                    LRSchedulerStage(
+                        optimizer=optimizer,
+                        policy=DynamicLRPolicy(
+                            trigger=PlateauMetricTrigger(
+                                patience=10,
+                                threshold=1e-4,
+                                threshold_mode="rel",
+                            ),
+                            factor=lr_decay_factor,
+                            min_lr=sched_min_lr,
+                            cooldown=dynamic_cooldown,
+                        ),
+                        budget=IndefiniteBudget(),
+                    )
+                ]
+            )
+
+        if scheduler_type == "warmup_cosine":
+            if (
+                warmup_budget is not None
+                or warmup_budget_ratio is not None
+                or eff_total_budget is not None
+            ):
+                ratio = (
+                    float(warmup_budget_ratio)
+                    if warmup_budget_ratio is not None
+                    else float(warmup_ratio)
+                )
+                base_total = (
+                    eff_total_budget
+                    if eff_total_budget is not None
+                    else EpochBudget(max_epochs=epochs)
+                )
+                if warmup_budget is not None:
+                    stage_warmup = warmup_budget.scaled(1.0)
+                    stage_cosine = _compute_remaining_budget(
+                        total_budget=base_total,
+                        warmup_budget=stage_warmup,
+                        fallback_ratio=1.0 - ratio,
+                    )
+                else:
+                    if not base_total.is_finite():
+                        raise ValueError(
+                            "warmup_cosine requires a finite total_budget."
+                        )
+                    stage_warmup = base_total.scaled(ratio)
+                    stage_cosine = _compute_remaining_budget(
+                        total_budget=base_total,
+                        warmup_budget=stage_warmup,
+                        fallback_ratio=1.0 - ratio,
+                    )
             else:
-                eff_warmup = max(1, int(epochs * warmup_ratio))
+                eff_warmup = (
+                    int(warmup_epochs)
+                    if warmup_epochs is not None
+                    else max(1, int(epochs * warmup_ratio))
+                )
+                if eff_warmup >= epochs:
+                    eff_warmup = max(1, epochs - 1)
+                eff_warmup = max(1, eff_warmup)
+                cosine_epochs = max(1, epochs - eff_warmup)
+                stage_warmup = EpochBudget(max_epochs=eff_warmup)
+                stage_cosine = EpochBudget(max_epochs=cosine_epochs)
+
+            return SequentialLRScheduler(
+                stages=[
+                    LRSchedulerStage(
+                        optimizer=optimizer,
+                        policy=LinearLRPolicy(start_factor=0.1, end_factor=1.0),
+                        budget=stage_warmup,
+                    ),
+                    LRSchedulerStage(
+                        optimizer=optimizer,
+                        policy=CosineAnnealingPolicy(min_lr=min_lr),
+                        budget=stage_cosine,
+                    ),
+                ]
+            )
+
+        if scheduler_type in ("warmup_dynamic", "dynamic"):
+            stages: List[LRSchedulerStage] = []
+            if scheduler_type == "warmup_dynamic":
+                stage_warmup_opt: Optional[Budget]
+                if warmup_budget is not None:
+                    stage_warmup_opt = warmup_budget.scaled(1.0)
+                elif warmup_budget_ratio is not None:
+                    base_total = (
+                        eff_total_budget
+                        if eff_total_budget is not None
+                        else EpochBudget(max_epochs=epochs)
+                    )
+                    stage_warmup_opt = base_total.scaled(float(warmup_budget_ratio))
+                elif warmup_epochs is not None:
+                    eff_warmup = max(0, int(warmup_epochs))
+                    stage_warmup_opt = (
+                        EpochBudget(max_epochs=eff_warmup) if eff_warmup > 0 else None
+                    )
+                elif total_budget is not None:
+                    stage_warmup_opt = total_budget.scaled(float(warmup_ratio))
+                else:
+                    eff_warmup = max(1, int(epochs * warmup_ratio))
+                    stage_warmup_opt = EpochBudget(max_epochs=eff_warmup)
+
+                if stage_warmup_opt is not None:
+                    stages.append(
+                        LRSchedulerStage(
+                            optimizer=optimizer,
+                            policy=LinearLRPolicy(start_factor=0.1, end_factor=1.0),
+                            budget=stage_warmup_opt,
+                        )
+                    )
+
             trigger = (
                 dynamic_trigger
                 if dynamic_trigger is not None
                 else PowerLawGainTrigger()
             )
             sched_min_lr = 0.0 if allow_below_min_lr else float(min_lr)
-            return DynamicLRScheduler(
-                optimizer=optimizer,
-                trigger=trigger,
-                warmup_epochs=eff_warmup,
-                start_factor=0.1,
-                factor=lr_decay_factor,
-                min_lr=sched_min_lr,
-                cooldown=dynamic_cooldown,
+            stages.append(
+                LRSchedulerStage(
+                    optimizer=optimizer,
+                    policy=DynamicLRPolicy(
+                        trigger=trigger,
+                        factor=lr_decay_factor,
+                        min_lr=sched_min_lr,
+                        cooldown=dynamic_cooldown,
+                    ),
+                    budget=IndefiniteBudget(),
+                )
             )
-        else:
-            raise ValueError(
-                f"Unsupported scheduler_type '{scheduler_type}'. Expected 'cosine', "
-                "'plateau', 'warmup_cosine', 'warmup_dynamic', 'dynamic', or None."
-            )
+            return SequentialLRScheduler(stages=stages)
+
+        raise ValueError(
+            f"Unsupported scheduler_type '{scheduler_type}'. Expected 'cosine', "
+            "'constant', 'plateau', 'warmup_cosine', 'warmup_dynamic', 'dynamic', "
+            "or None."
+        )
 
     @classmethod
     def create_adamw(
@@ -967,6 +1301,9 @@ class OptimizerFactory:
         dynamic_trigger: Optional[LRReductionTrigger] = None,
         lr_decay_factor: float = 0.5,
         dynamic_cooldown: int = 0,
+        total_budget: Optional[Budget] = None,
+        warmup_budget: Optional[Budget] = None,
+        warmup_budget_ratio: Optional[float] = None,
     ) -> OptimizerController:
         """Construct an OptimizerController managing an AdamW optimizer instance.
 
@@ -979,8 +1316,8 @@ class OptimizerFactory:
         weight_decay : float, default=1e-4
             AdamW weight decay coefficient.
         scheduler_type : Optional[str], default='cosine'
-            Type of scheduler: 'cosine', 'plateau', 'warmup_cosine',
-            'warmup_dynamic', 'dynamic', or None.
+            Type of scheduler: 'cosine', 'constant', 'plateau',
+            'warmup_cosine', 'warmup_dynamic', 'dynamic', or None.
         epochs : int, default=100
             Total planned training epochs.
         min_lr : float, default=1e-6
@@ -988,17 +1325,25 @@ class OptimizerFactory:
         use_amp : bool, default=False
             Whether to initialize automatic mixed precision GradScaler.
         kill_switch : Optional[KillSwitch], default=None
-            Pluggable safety strategy (NaN divergence, early stopping, min LR).
+            Pluggable safety strategy (NaN divergence, early stopping, min LR,
+            wall-clock, or FLOPs).
         warmup_ratio : float, default=0.1
             Warmup epoch ratio for 'warmup_cosine' or 'warmup_dynamic'.
         warmup_epochs : Optional[int], default=None
             Explicit number of warmup epochs overriding ``warmup_ratio``.
         dynamic_trigger : Optional[LRReductionTrigger], default=None
-            Trigger strategy for ``DynamicLRScheduler``.
+            Trigger strategy for ``DynamicLRPolicy``.
         lr_decay_factor : float, default=0.5
             Multiplicative LR decay factor for dynamic or plateau schedulers.
         dynamic_cooldown : int, default=0
-            Post-reduction cooldown epochs for ``DynamicLRScheduler``.
+            Post-reduction cooldown epochs for ``DynamicLRPolicy``.
+        total_budget : Optional[Budget], default=None
+            Optional total compute budget overriding ``epochs`` for scheduling.
+        warmup_budget : Optional[Budget], default=None
+            Optional explicit budget for the warmup stage.
+        warmup_budget_ratio : Optional[float], default=None
+            Optional fraction in ``(0, 1)`` scaling ``total_budget`` (or an
+            attached budget kill switch) into the warmup stage budget.
 
         Returns
         -------
@@ -1018,6 +1363,10 @@ class OptimizerFactory:
             lr_decay_factor=lr_decay_factor,
             dynamic_cooldown=dynamic_cooldown,
             allow_below_min_lr=_contains_min_lr_kill_switch(kill_switch),
+            total_budget=total_budget,
+            warmup_budget=warmup_budget,
+            warmup_budget_ratio=warmup_budget_ratio,
+            kill_switch=kill_switch,
         )
         return OptimizerController(
             optimizer=optimizer,
@@ -1044,6 +1393,9 @@ class OptimizerFactory:
         dynamic_trigger: Optional[LRReductionTrigger] = None,
         lr_decay_factor: float = 0.5,
         dynamic_cooldown: int = 0,
+        total_budget: Optional[Budget] = None,
+        warmup_budget: Optional[Budget] = None,
+        warmup_budget_ratio: Optional[float] = None,
     ) -> OptimizerController:
         """Construct an OptimizerController managing a Lion optimizer instance.
 
@@ -1058,8 +1410,8 @@ class OptimizerFactory:
         betas : Tuple[float, float], default=(0.9, 0.99)
             Lion beta parameters.
         scheduler_type : Optional[str], default='cosine'
-            Type of scheduler: 'cosine', 'plateau', 'warmup_cosine',
-            'warmup_dynamic', 'dynamic', or None.
+            Type of scheduler: 'cosine', 'constant', 'plateau',
+            'warmup_cosine', 'warmup_dynamic', 'dynamic', or None.
         epochs : int, default=100
             Total planned training epochs.
         min_lr : float, default=1e-6
@@ -1067,17 +1419,25 @@ class OptimizerFactory:
         use_amp : bool, default=False
             Whether to initialize automatic mixed precision GradScaler.
         kill_switch : Optional[KillSwitch], default=None
-            Pluggable safety strategy (NaN divergence, early stopping, min LR).
+            Pluggable safety strategy (NaN divergence, early stopping, min LR,
+            wall-clock, or FLOPs).
         warmup_ratio : float, default=0.1
             Warmup epoch ratio for 'warmup_cosine' or 'warmup_dynamic'.
         warmup_epochs : Optional[int], default=None
             Explicit number of warmup epochs overriding ``warmup_ratio``.
         dynamic_trigger : Optional[LRReductionTrigger], default=None
-            Trigger strategy for ``DynamicLRScheduler``.
+            Trigger strategy for ``DynamicLRPolicy``.
         lr_decay_factor : float, default=0.5
             Multiplicative LR decay factor for dynamic or plateau schedulers.
         dynamic_cooldown : int, default=0
-            Post-reduction cooldown epochs for ``DynamicLRScheduler``.
+            Post-reduction cooldown epochs for ``DynamicLRPolicy``.
+        total_budget : Optional[Budget], default=None
+            Optional total compute budget overriding ``epochs`` for scheduling.
+        warmup_budget : Optional[Budget], default=None
+            Optional explicit budget for the warmup stage.
+        warmup_budget_ratio : Optional[float], default=None
+            Optional fraction in ``(0, 1)`` scaling ``total_budget`` (or an
+            attached budget kill switch) into the warmup stage budget.
 
         Returns
         -------
@@ -1097,6 +1457,10 @@ class OptimizerFactory:
             lr_decay_factor=lr_decay_factor,
             dynamic_cooldown=dynamic_cooldown,
             allow_below_min_lr=_contains_min_lr_kill_switch(kill_switch),
+            total_budget=total_budget,
+            warmup_budget=warmup_budget,
+            warmup_budget_ratio=warmup_budget_ratio,
+            kill_switch=kill_switch,
         )
         return OptimizerController(
             optimizer=optimizer,
@@ -1123,6 +1487,9 @@ class OptimizerFactory:
         dynamic_trigger: Optional[LRReductionTrigger] = None,
         lr_decay_factor: float = 0.5,
         dynamic_cooldown: int = 0,
+        total_budget: Optional[Budget] = None,
+        warmup_budget: Optional[Budget] = None,
+        warmup_budget_ratio: Optional[float] = None,
         **kwargs: Any,
     ) -> OptimizerController:
         """Construct an OptimizerController dynamically based on an optimizer type identifier.
@@ -1138,8 +1505,8 @@ class OptimizerFactory:
         weight_decay : float, default=1e-4
             Weight decay coefficient.
         scheduler_type : Optional[str], default='cosine'
-            Type of scheduler: 'cosine', 'plateau', 'warmup_cosine',
-            'warmup_dynamic', 'dynamic', or None.
+            Type of scheduler: 'cosine', 'constant', 'plateau',
+            'warmup_cosine', 'warmup_dynamic', 'dynamic', or None.
         epochs : int, default=100
             Total planned training epochs.
         min_lr : float, default=1e-6
@@ -1153,11 +1520,18 @@ class OptimizerFactory:
         warmup_epochs : Optional[int], default=None
             Explicit number of warmup epochs overriding ``warmup_ratio``.
         dynamic_trigger : Optional[LRReductionTrigger], default=None
-            Trigger strategy for ``DynamicLRScheduler``.
+            Trigger strategy for ``DynamicLRPolicy``.
         lr_decay_factor : float, default=0.5
             Multiplicative LR decay factor for dynamic or plateau schedulers.
         dynamic_cooldown : int, default=0
-            Post-reduction cooldown epochs for ``DynamicLRScheduler``.
+            Post-reduction cooldown epochs for ``DynamicLRPolicy``.
+        total_budget : Optional[Budget], default=None
+            Optional total compute budget overriding ``epochs`` for scheduling.
+        warmup_budget : Optional[Budget], default=None
+            Optional explicit budget for the warmup stage.
+        warmup_budget_ratio : Optional[float], default=None
+            Optional fraction in ``(0, 1)`` scaling ``total_budget`` (or an
+            attached budget kill switch) into the warmup stage budget.
         **kwargs : Any
             Additional algorithm-specific parameters (e.g. betas for Lion).
 
@@ -1182,6 +1556,9 @@ class OptimizerFactory:
                 dynamic_trigger=dynamic_trigger,
                 lr_decay_factor=lr_decay_factor,
                 dynamic_cooldown=dynamic_cooldown,
+                total_budget=total_budget,
+                warmup_budget=warmup_budget,
+                warmup_budget_ratio=warmup_budget_ratio,
             )
         elif opt_type == "lion":
             betas = kwargs.get("betas", (0.9, 0.99))
@@ -1200,11 +1577,48 @@ class OptimizerFactory:
                 dynamic_trigger=dynamic_trigger,
                 lr_decay_factor=lr_decay_factor,
                 dynamic_cooldown=dynamic_cooldown,
+                total_budget=total_budget,
+                warmup_budget=warmup_budget,
+                warmup_budget_ratio=warmup_budget_ratio,
             )
         else:
             raise ValueError(
                 f"Unsupported optimizer_type '{optimizer_type}'. Supported algorithms: 'adamw', 'lion'."
             )
+
+
+def _compute_remaining_budget(
+    total_budget: Budget,
+    warmup_budget: Budget,
+    fallback_ratio: float,
+) -> Budget:
+    """Compute remaining stage budget after subtracting a matching warmup budget."""
+    if isinstance(total_budget, EpochBudget) and isinstance(warmup_budget, EpochBudget):
+        return EpochBudget(
+            max_epochs=max(1, total_budget.max_epochs - warmup_budget.max_epochs)
+        )
+    if isinstance(total_budget, WallClockBudget) and isinstance(
+        warmup_budget, WallClockBudget
+    ):
+        rem_sec = total_budget.max_train_seconds - warmup_budget.max_train_seconds
+        if rem_sec <= 0.0:
+            raise ValueError(
+                "warmup_budget must be strictly smaller than total_budget."
+            )
+        return WallClockBudget(max_train_seconds=rem_sec)
+    if isinstance(total_budget, FLOPsBudget) and isinstance(
+        warmup_budget, FLOPsBudget
+    ):
+        rem_flops = total_budget.max_flops - warmup_budget.max_flops
+        if rem_flops <= 0.0:
+            raise ValueError(
+                "warmup_budget must be strictly smaller than total_budget."
+            )
+        return FLOPsBudget(
+            max_flops=rem_flops,
+            flops_per_step=total_budget.flops_per_step,
+        )
+    return total_budget.scaled(max(1e-6, fallback_ratio))
 
 
 # Drop-in backward compatibility alias
