@@ -1,0 +1,67 @@
+# AeroJEPA computational scaling configuration.
+# Identical cloud generator, supervision, precision, optimizer, and scales.
+profile:
+  name: irregular_center_compress
+  cloud_format: center_compress_v1
+  seed: 0
+  base_points: 32768
+  base_shape: [128, 256]
+  scales: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+  jitter_fraction: 0.25
+  batch_size: 1
+  input_channels: 4
+  output_channels: 1
+  query_points: 8192
+  source_centers: 2048
+  global_source_points: 2048
+  max_neighbors: 32
+  dtype: float32
+  compile: false
+  activation_checkpointing: false
+  warmup_steps: 1
+  measured_steps: 3
+  repeats: 3
+  optimizer: adamw
+  learning_rate: 1.0e-4
+  weight_decay: 0.0
+  # Cache for uniformly sampled token centers.
+  cloud_cache_root: experiments/Scaling/data/aerojepa_uniform_tokens_clouds
+  result_root: experiments/Scaling/results/irregular_center_compress
+
+models:
+  aerojepa:
+    enabled: true
+    # 20,300,449 training parameters; 16,038,801 without the target encoder.
+    token_dim: 224
+    heads: 8
+    encoder_layers: 6
+    predictor_layers: 6
+    decoder_layers: 6
+    decoder_attention_layers: 4
+    mlp_ratio: 4
+    # Context token capacity grows with input count; pooling cap stays fixed.
+    # Native tokenization caps actual tokens at the available point count,
+    # so the target branch retains at most the 8,192 supervised queries.
+    tokens: 2048
+    cluster_size: 32
+    center_policy: uniform_without_replacement
+    encoder_neighbors: 16
+    predictor_neighbors: 8
+    decoder_neighbors: 8
+    point_pe_bands: 6
+    decoder_pe_bands: 16
+    decoder_chunk_size: 1024
+    scale_with_profile: [tokens]
+    # Match the released execution without activation checkpointing.
+    activation_checkpointing: false
+    # No freestream conditioning in this generic synthetic operator test.
+    condition_channels: null
+    # Complete coupled objective. Target encoder reuses the supervised queries
+    # so it receives no extra ground-truth labels beyond the common 8,192.
+    latent_weight: 1.0
+    latent_mse_weight: 0.5
+    latent_cosine_weight: 0.5
+    sigreg_weight: 0.01
+    sigreg_context_weight: 0.0
+    sigreg_knots: 17
+    sigreg_projections: 1024

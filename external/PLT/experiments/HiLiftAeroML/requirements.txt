@@ -1,0 +1,7 @@
+numpy
+scipy
+torch
+PyYAML
+huggingface_hub
+hf_xet
+pytest

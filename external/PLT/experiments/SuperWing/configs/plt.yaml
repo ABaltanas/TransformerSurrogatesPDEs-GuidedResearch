@@ -1,0 +1,126 @@
+# Paper configuration with a separate workspace for reproduction.
+experiment:
+  name: plt
+  benchmark: SuperWing surface flow
+  protocol: official_shape_disjoint_90_10
+  workspace_root: experiments/SuperWing/workspaces/plt_reproduced
+  seed: 0
+  deterministic: true
+  references:
+    dataset_paper: https://arxiv.org/abs/2512.14397
+    dataset: https://huggingface.co/datasets/yunplus/SuperWing
+    aerojepa_paper: https://arxiv.org/abs/2605.05586
+data:
+  backend: full
+  raw_root: experiments/SuperWing/SuperWing
+  processed_root: experiments/SuperWing/data/processed
+  geometry_file: geom0.npy
+  vertex_geometry_file: origingeom.npy
+  target_file: data.npy
+  index_file: index.npy
+  training_index_file: training_samples_index.txt
+  sample_file: experiments/SuperWing/data/sample/superwing_smoke.npz
+  grid_shape:
+  - 128
+  - 256
+  vertex_grid_shape:
+  - 129
+  - 257
+  points_per_field: 32768
+  total_samples: 28856
+  geometries: 4239
+  train_samples: 25985
+  test_samples: 2871
+  split: official_shape_disjoint
+  condition_names:
+  - angle_of_attack
+  - Mach
+  condition_bounds:
+  - - 2.0
+    - 12.0
+  - - 0.75
+    - 0.9
+  condition_normalization: fixed_bounds_minus_one_one
+  target_names:
+  - Cp
+  - Cf_tau
+  - Cf_z
+  target_scale_factors:
+  - 1.0
+  - 150.0
+  - 300.0
+  output_normalization: published_channel_scaling
+  metric_normalization: per_sample_target_channel_range
+  coordinate_normalization: training_isotropic_unit_box
+  measure_estimator: structured_surface_cell_area
+  verify_large_file_hashes: false
+  preload: true
+model:
+  name: PLT_LIT
+  implementation: plt
+  source_channels: 0
+  out_channels: 3
+  spatial_dim: 3
+  hidden_channels: 128
+  source_layers: 4
+  layers: 4
+  heads: 8
+  qk_channels: 64
+  radius: 0.01
+  decoder_radius: sqrt_density
+  max_neighbors: 48
+  global_tokens: 16
+  global_every: 1
+  global_weighting: quadrature
+  conditioning: zero_adanorm
+  condition_embedding_dim: 96
+  mlp_ratio: 1.0
+  relative_hidden_channels: 32
+  dropout: 0.0
+  attention_normalization: softmax
+  attention_backend: csr_fused
+  source_execution: active_compact
+  source_processing: center_compress
+  decoder_source_mode: centers
+  decoder_chunk_size: null
+  checkpoint_source_blocks: false
+  checkpoint_decoder: false
+  volume_estimator: auto
+  cutoff_power: null
+  position_encoding: sine_cosine
+  position_encoding_scale: 200.0
+  position_encoding_max_wavelength: 10000.0
+sampling:
+  source_points_per_field: 32768
+  query_points_per_field: 2048
+  source_centers_per_field: 8192
+  global_source_points_per_field: 8192
+  query_policy: independent_uniform_without_replacement
+  center_policy: fps
+  evaluation_center_policy: fps
+  fps_workers: 8
+  geometry: shape_specific_precomputed_radius_graph_csr
+training:
+  field_batch_size: 4
+  epochs: 200
+  loss: mse
+  evaluate_every: 20
+  num_workers: 0
+  compile: false
+  float32_matmul_precision: high
+  gradient_clip_norm: null
+  optimizer:
+    name: adam
+    learning_rate: 0.001
+    weight_decay: 0.0
+  scheduler:
+    name: warmup_cosine_lr
+    warmup_epochs: 10
+    warmup_start_learning_rate: 0.0001
+    min_learning_rate: 1.0e-06
+evaluation:
+  selection_metric: mean_channel_normalized_mae
+  checkpoint: best
+  field_batch_size: 1
+  num_workers: 0
+  plot_samples: 3

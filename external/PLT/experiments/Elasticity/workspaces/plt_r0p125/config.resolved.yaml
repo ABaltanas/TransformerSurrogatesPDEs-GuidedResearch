@@ -1,0 +1,94 @@
+experiment:
+  name: plt
+  benchmark: geo_fno_elasticity
+  protocol: first_1000_last_200
+  workspace_root: experiments/Elasticity/workspaces/plt_r0p125
+  seed: 47
+  deterministic: true
+  references:
+    geo_fno_paper: https://arxiv.org/abs/2207.05209
+    geo_fno_commit: d499bde15104f4ac34db6eaf57d3528a101e4ef6
+    transolver_commit: 75e0f67643806a81cd1d3f6adc88dd8c02416fe7
+data:
+  raw_root: experiments/Elasticity/data/elasticity/Meshes
+  processed_root: experiments/Elasticity/data/processed
+  coordinate_file: Random_UnitCell_XY_10.npy
+  target_file: Random_UnitCell_sigma_10.npy
+  total_samples: 2000
+  points_per_field: 972
+  train_samples: 1000
+  test_samples: 200
+  split: first_train_last_test
+  coordinate_domain:
+  - - 0.0
+    - 1.0
+  - - 0.0
+    - 1.0
+  output_normalization: global_unit_gaussian
+  normalization_epsilon: 1.0e-08
+  measure_estimator: knn
+  measure_neighbors: 8
+model:
+  name: PLT_LIT
+  implementation: plt
+  source_channels: 0
+  out_channels: 1
+  spatial_dim: 2
+  hidden_channels: 128
+  source_layers: 4
+  layers: 4
+  heads: 8
+  qk_channels: 64
+  radius: 0.125
+  decoder_radius: sqrt_density
+  max_neighbors: 48
+  global_tokens: 16
+  global_every: 1
+  global_weighting: quadrature
+  conditioning: none
+  mlp_ratio: 1.0
+  relative_hidden_channels: 32
+  dropout: 0.0
+  attention_normalization: softmax
+  attention_backend: csr_fused
+  source_execution: full
+  source_processing: center_compress
+  decoder_source_mode: centers
+  volume_estimator: auto
+  cutoff_power: null
+  position_encoding: sine_cosine
+  position_encoding_scale: 200.0
+  position_encoding_max_wavelength: 10000.0
+sampling:
+  source_points_per_field: 972
+  query_points_per_field: 256
+  source_centers_per_field: 972
+  global_source_points_per_field: 972
+  center_policy: fps
+  evaluation_center_policy: fps
+  query_policy: independent_uniform_without_replacement
+  geometry: sample_specific_precomputed_radius_graph_csr
+training:
+  field_batch_size: 4
+  epochs: 2000
+  loss: relative_l2
+  evaluate_every: 25
+  num_workers: 0
+  compile: false
+  float32_matmul_precision: high
+  optimizer:
+    name: adamw
+    learning_rate: 0.001
+    weight_decay: 1.0e-05
+  scheduler:
+    name: one_cycle_lr
+    max_learning_rate: 0.001
+    pct_start: 0.2
+    anneal_strategy: cos
+    div_factor: 10.0
+    final_div_factor: 100.0
+evaluation:
+  metric: relative_l2
+  checkpoint: best
+  field_batch_size: 2
+  plot_samples: 3

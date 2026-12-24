@@ -1,0 +1,104 @@
+# Irregular point-cloud computational scaling.
+# All models are approximately 20M at scale 1. UPT's learned latent queries
+# grow with scale, intentionally increasing its parameter count thereafter.
+profile:
+  name: irregular_center_compress
+  cloud_format: center_compress_v1
+  seed: 0
+  base_points: 32768
+  base_shape: [128, 256]
+  scales: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+  jitter_fraction: 0.25
+  batch_size: 1
+  input_channels: 4
+  output_channels: 1
+  query_points: 8192
+  source_centers: 2048
+  global_source_points: 2048
+  max_neighbors: 32
+  dtype: float32
+  compile: false
+  activation_checkpointing: false
+  warmup_steps: 1
+  measured_steps: 3
+  repeats: 3
+  optimizer: adamw
+  learning_rate: 1.0e-4
+  weight_decay: 0.0
+  cloud_cache_root: experiments/Scaling/data/center_compress_clouds
+  result_root: experiments/Scaling/results/irregular_center_compress
+
+models:
+  plt_center_compress: &center_compress
+    enabled: true
+    # 19,562,249 parameters, independent of scale.
+    source_processing: center_compress
+    decoder_source_mode: centers
+    hidden_channels: 384
+    source_layers: 6
+    query_layers: 6
+    heads: 6
+    qk_channels: 192
+    mlp_ratio: 4.0
+    relative_hidden_channels: 64
+    radius: 0.04
+    # Base sqrt-density radius, fixed across scales (including fixed centers).
+    decoder_radius: 0.16
+    max_neighbors: 32
+    center_max_neighbors: 32
+    decoder_max_neighbors: 32
+    source_centers: 2048
+    global_source_points: 2048
+    global_tokens: 16
+    global_every: 11
+    scale_with_profile: [source_centers]
+    checkpoint_source_blocks: true
+    checkpoint_decoder: true
+    decoder_chunk_size: 1024
+    compact_decoder_sources: true
+    decoder_order: spatial
+
+  plt_center_compress_fixed_centers:
+    <<: *center_compress
+    # Only the fine-input aggregation cap grows, not the center/query caps.
+    scale_with_profile: [max_neighbors]
+
+  upt:
+    enabled: true
+    # 20,093,953 parameters at scale 1; unconditioned upstream building blocks.
+    gnn_channels: 192
+    encoder_channels: 192
+    latent_channels: 384
+    decoder_channels: 192
+    encoder_heads: 3
+    latent_heads: 6
+    decoder_heads: 3
+    encoder_layers: 4
+    latent_layers: 4
+    decoder_layers: 4
+    condition_channels: null
+    supernodes: 2048
+    latent_tokens: 512
+    max_neighbors: 32
+    scale_with_profile: [supernodes, latent_tokens]
+    # Match the original UPT execution without activation checkpointing.
+    activation_checkpointing: false
+
+  transolver_l:
+    enabled: true
+    # 19,994,185 parameters. Unchanged upstream full-field forward.
+    hidden_channels: 384
+    layers: 12
+    heads: 6
+    slice_tokens: 32
+    mlp_ratio: 4
+
+  transolver_plus_l:
+    enabled: true
+    # 18,246,997 parameters. Full-field forward and native checkpointing.
+    hidden_channels: 384
+    layers: 12
+    heads: 6
+    slice_tokens: 32
+    mlp_ratio: 4
+    activation_checkpointing: true

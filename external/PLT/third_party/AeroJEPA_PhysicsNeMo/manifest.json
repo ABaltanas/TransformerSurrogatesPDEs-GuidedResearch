@@ -1,0 +1,21 @@
+{
+  "repository": "https://github.com/NVIDIA/physicsnemo",
+  "commit": "26eaf48a7219ee9cb481ce338676758b41bfa6ce",
+  "sha256": {
+    "LICENSE.txt": "f804cfd52b3bacfd16cb9e80c1af55ccd97a0c41159fc06452d7b8b44432149f",
+    "examples/cfd/external_aerodynamics/aerojepa/conf/model/aerojepa_paper.yaml": "6010b248f0737be103762f370f47402c72ab617e2de06de2cd937d3d2a69fa2a",
+    "examples/cfd/external_aerodynamics/aerojepa/conf/training/superwing.yaml": "4fbd4e7be30237bd51a9d1bf0802e32e7041548d99f3f4f3c0bc2122713afdb1",
+    "examples/cfd/external_aerodynamics/aerojepa/src/losses/builders.py": "cfadbc917ca8fc4bf98b1d68f79f495d276ffc81c35d1365fe9fda885db417cd",
+    "examples/cfd/external_aerodynamics/aerojepa/src/losses/sigreg.py": "d6f8f2544988426bd4cbbbef42986910a2d80424e94b28c676fca71945e66161",
+    "physicsnemo/experimental/models/aerojepa/decoder.py": "bfa4c597c62754a03252df71e1e20979ded8fba4c71f869d3cb0d98c40f5f77b",
+    "physicsnemo/experimental/models/aerojepa/encoders/point.py": "dbbda545c296794e68513ab83f3edeed9107ae416fc298ac752489762568c694",
+    "physicsnemo/experimental/models/aerojepa/layers/token_utils.py": "a98f38a5e927e74fefd0ece434599cf0b21e38da5cc800bd00017fb91584e39c",
+    "physicsnemo/experimental/models/aerojepa/layers/types.py": "4d7d36886900619b342aed50e741b4e15be48f7d261fdc6ba75edc0d6bd2ccac",
+    "physicsnemo/experimental/models/aerojepa/predictor.py": "1c6d0d09635da01841c20f6977ddb8c8ceaadce51e9b7494cd16f9c9710fa443",
+    "physicsnemo/experimental/nn/point_tokenizer.py": "7a959a1985dcad809034c52f3b64c1d8966907634e77a46899158001463002c7",
+    "physicsnemo/experimental/nn/point_utils.py": "6378d6b5be39efe8d7ca6baf5d8288f31db9c1dd6b1cd0cb10c259541757f653",
+    "physicsnemo/nn/module/embedding_layers.py": "86a8a480771e1606f3fc6c10e009eafc8cd1fa18c324965bc9a88f33c577d769",
+    "physicsnemo/nn/module/mlp_layers.py": "8c781b78de29a7f926fa01294349b38e08318634c962c75b629378cf2cadec6b",
+    "physicsnemo/nn/module/point_transformer_attention.py": "64efe22f1cb4144780f5d69b1dc17c6292e6faa87122cc8f60c2b9791dea857e"
+  }
+}

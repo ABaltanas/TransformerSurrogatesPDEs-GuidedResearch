@@ -1,0 +1,7 @@
+# No local path in ANY encoder or decoder block. Global quadrature stays on.
+extends: plt.yaml
+experiment:
+  workspace_root: experiments/Elasticity/workspaces/global_only_nc972
+model:
+  name: ELASTICITY_PLT_ABLATION
+  ablation: global_only

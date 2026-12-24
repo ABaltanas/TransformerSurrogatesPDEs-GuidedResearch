@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+build/
+dist/
+.DS_Store
+# No raw/processed datasets or regenerated prediction arrays in the code repository.
+experiments/*/data/
+experiments/SuperWing/SuperWing/
+experiments/HiLiftAeroML/HiLiftAeroML/*
+!experiments/HiLiftAeroML/HiLiftAeroML/splits/
+experiments/HiLiftAeroML/HiLiftAeroML/splits/*
+!experiments/HiLiftAeroML/HiLiftAeroML/splits/manifest.json
+experiments/*/figures/data/
+experiments/*/figures/outputs/
+reproduced/
+*.npy
+*.npz
+*.mat
+# Selected checkpoints are deliberately included in this submission.

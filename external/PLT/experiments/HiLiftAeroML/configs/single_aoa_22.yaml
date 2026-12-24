@@ -1,0 +1,81 @@
+# HiLiftAeroML single_aoa_22 with 1,000 epochs and RAM preloading.
+# First source block aggregates fine support, then only centers are retained.
+experiment:
+  name: plt
+  benchmark: HiLiftAeroML surface pressure
+  workspace_root: experiments/HiLiftAeroML/workspaces/single_aoa_22
+  seed: 0
+  deterministic: true
+data:
+  repo_id: nvidia/HiLiftAeroML
+  revision: bbec30bcfc6103309c1375c5228b3ad0a586bfaf
+  metadata_root: experiments/HiLiftAeroML/HiLiftAeroML
+  raw_root: experiments/HiLiftAeroML/data/raw
+  processed_root: experiments/HiLiftAeroML/data/processed
+  split: single_aoa_22
+  target: Cp
+  pressure_array: PROJ(AVG(P))
+  reference_pressure: 176.352
+  coordinate_normalization: per_geometry_isotropic_bbox
+model:
+  name: PLT_LIT
+  implementation: plt
+  source_channels: 0
+  out_channels: 1
+  spatial_dim: 3
+  hidden_channels: 256
+  source_layers: 6
+  layers: 6
+  heads: 8
+  qk_channels: 128
+  radius: 0.004
+  # Used by the remaining five source blocks and all decoder blocks.
+  decoder_radius: sqrt_density
+  max_neighbors: 48
+  global_tokens: 16
+  global_every: 1
+  global_weighting: quadrature
+  conditioning: none
+  mlp_ratio: 1.0
+  relative_hidden_channels: 32
+  dropout: 0.0
+  attention_normalization: softmax
+  attention_backend: csr_fused
+  source_execution: active_compact
+  source_processing: center_compress
+  decoder_source_mode: centers
+  volume_estimator: auto
+  cutoff_power: null
+  position_encoding: sine_cosine
+  position_encoding_scale: 200.0
+  position_encoding_max_wavelength: 10000.0
+sampling:
+  source_points_per_field: 1048576
+  source_centers_per_field: 8192
+  global_source_points_per_field: 8192
+  query_points_per_field: 8192
+  center_policy: fps
+  query_policy: independent_uniform_without_replacement
+training:
+  field_batch_size: 1
+  epochs: 1000
+  # Requires the offline query cache. No native-field I/O during training/validation.
+  preload_data: true
+  preload_max_gib: 64.0
+  log_every_cases: 1
+  optimizer:
+    name: adamw
+    learning_rate: 1.0e-3
+    weight_decay: 1.0e-5
+  scheduler:
+    name: warmup_cosine_lr
+    warmup_epochs: 5
+    warmup_start_learning_rate: 1.0e-4
+    min_learning_rate: 1.0e-6
+  loss: area_weighted_relative_l2
+evaluation:
+  validate_every: 10
+  validation_query_points: 65536
+  final_query_points: all
+  query_chunk_size: 8192
+  checkpoint: best_validation

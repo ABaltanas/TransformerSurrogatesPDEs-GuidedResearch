@@ -1,0 +1,7 @@
+einops>=0.7
+kappamodules>=0.1
+PyYAML>=6
+scipy>=1.10
+timm>=0.9
+torch-geometric>=2.5
+torch-scatter>=2.1
