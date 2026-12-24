@@ -10,7 +10,7 @@ This document indexes the executable CLI utilities in `scripts/` covering datase
 | Script | Purpose |
 | :--- | :--- |
 | [`scripts/preprocess_dataset.py`](./preprocess_dataset.py) | Run `DatasetEngine` to build normalized `.npz` splits (`train`, `val`, `test`) and `statistical_data.json`. |
-| [`scripts/evaluate_model.py`](./evaluate_model.py) | Unified model evaluation CLI (`SMART` / `uPDEt`) computing physical metrics, joint 4-channel Rel-L2, and trajectory rollouts. |
+| [`scripts/evaluate_model.py`](./evaluate_model.py) | Unified model evaluation CLI (`SMART` / `uPDEt` / `PLT`) computing physical metrics, joint 4-channel Rel-L2, and trajectory rollouts. |
 
 ### Training & Parametric Sweeps
 | Script / Config | Purpose |
@@ -23,6 +23,10 @@ This document indexes the executable CLI utilities in `scripts/` covering datase
 | [`scripts/training/runners/updet/train_updet_temporal.py`](./training/runners/updet/train_updet_temporal.py) | Train continuous time-conditioned `UPDEtModelWrapper` with FlashAttention or SDPA fallback. |
 | [`scripts/training/runners/updet/run_parametric_study_temporal.py`](./training/runners/updet/run_parametric_study_temporal.py) | Sequential uPDEt-KNN sweep orchestrator supporting hierarchical list sweeps and convergence-rate stopping. |
 | [`scripts/training/runners/updet/config/sweep_config.yaml`](./training/runners/updet/config/sweep_config.yaml) | Standard YAML sweep template for uPDEt-KNN (`--config`). |
+| [`scripts/training/runners/plt/train_plt_final_step.py`](./training/runners/plt/train_plt_final_step.py) | Train `PLTModelWrapper` on static final-step snapshots using `DieDatasetPointSetBatchLoader`. |
+| [`scripts/training/runners/plt/train_plt_temporal.py`](./training/runners/plt/train_plt_temporal.py) | Train continuous time-conditioned `PLTModelWrapper` trajectories with optional `train_query_points` subsampling and SM $\ge 7.0$ Triton gating. |
+| [`scripts/training/runners/plt/run_parametric_study_temporal.py`](./training/runners/plt/run_parametric_study_temporal.py) | Sequential PLT sweep orchestrator with auto-resume, `parametros.txt` audit logs, and leaderboard export. |
+| [`scripts/training/runners/plt/config/sweep_config.yaml`](./training/runners/plt/config/sweep_config.yaml) | Standard YAML sweep template for PLT (`--config`). |
 
 **Running a YAML-configured sweep:**
 ```bash
@@ -40,6 +44,7 @@ python scripts/training/runners/smart/run_parametric_study_temporal.py \
 | :--- | :--- |
 | [`scripts/training/examples/train_smart_temporal_minimal.py`](./training/examples/train_smart_temporal_minimal.py) | Minimal end-to-end SMART training walkthrough (see [notes](./training/examples/README.md)). |
 | [`scripts/training/examples/train_updet_temporal_minimal.py`](./training/examples/train_updet_temporal_minimal.py) | Minimal end-to-end uPDEt-KNN training walkthrough. |
+| [`scripts/training/examples/train_plt_temporal_minimal.py`](./training/examples/train_plt_temporal_minimal.py) | Minimal end-to-end PLT training walkthrough with `PointSetBatch`. |
 | [`scripts/plotting/plot_figure3_benchmark_with_smart.py`](./plotting/plot_figure3_benchmark_with_smart.py) | Generate plasticity benchmark comparison bar chart (joint 4-channel Rel-L2 vs. literature). |
 | [`scripts/generate_component_docs.py`](./generate_component_docs.py) | Auto-generate (`--write`) and verify (`--check`) DI component tables in `doc/architecture/*/components.md` from `src/` AST. |
 

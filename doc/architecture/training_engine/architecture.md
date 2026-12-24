@@ -17,7 +17,7 @@
 
 | Subsystem | Documentation | Key Pattern |
 | :--- | :--- | :--- |
-| **Model Wrappers** | [SMARTModelWrapper.md](./model_wrappers/SMARTModelWrapper.md) · [UPDEtModelWrapper.md](./model_wrappers/UPDEtModelWrapper.md) | Adapter (`EXPECTED_BATCH_TYPE = SurfVolBatch`) |
+| **Model Wrappers** | [SMARTModelWrapper.md](./model_wrappers/SMARTModelWrapper.md) · [UPDEtModelWrapper.md](./model_wrappers/UPDEtModelWrapper.md) · [PLTModelWrapper.md](./model_wrappers/PLTModelWrapper.md) | Adapter (`EXPECTED_BATCH_TYPE = SurfVolBatch` / `PointSetBatch`) |
 | **Batch Loaders** | [SurfVolBatchLoader.md](./batch_loaders/SurfVolBatchLoader.md) | Bidirectional Template Method (`_extract_surf_vol` $\leftrightarrow$ `_reconstruct_surf_vol`) |
 | **Optimization & Safety** | [OptimizerController.md](./optimizers/OptimizerController.md) | Factory + Bridge (`AdamW` / `Lion`) + Orthogonal Strategy (`SequentialLRScheduler` / `LRSchedulerStage` with `LRPolicy` × `Budget`, `KillSwitch` incl. `WallClockKillSwitch` / `FLOPsKillSwitch`, opt-in `RollbackWeightSafeguard`) |
 
@@ -128,7 +128,10 @@ Defined in [`contracts.py`](../../../src/training/contracts.py), it is the curre
   - **Utilities:** `batch_size` to read `B`, and `to(device)` to move every tensor in the batch to the GPU in one call.
 
 > [!NOTE]
-> `StandardBatchLoader` uses a plain `dict` as its contract (`BATCH_TYPE = dict`), meant for grid-based models such as FNO or UNet that work directly on the dataset layout. It is not compatible with the Surface/Volume wrappers.
+> `StandardBatchLoader` uses a plain `dict` as its contract (`BATCH_TYPE = dict`), meant for grid-based models such as FNO or UNet that work directly on the dataset layout. It is not compatible with the Surface/Volume or Point-Set wrappers.
+
+### `PointSetBatch` — `DieDatasetPointSetBatchLoader` $\rightarrow$ `PLTModelWrapper`
+Defined in [`contracts.py`](../../../src/training/contracts.py), it is the typed Source-to-Query contract for point-set local operators (`PLTModelWrapper`). It carries normalized `source_coords`, `query_coords`, optional nodal `source_values` (e.g., standardized die height $S_d(x)$ broadcast over the $101 \times 31$ billet grid), quadrature `source_weights`, global `condition`, optional cached `source_neighbor_indices` / `query_indices`, `targets`, and `metadata`. `DieDatasetPointSetBatchLoader.reconstruct_predictions(...)` restores the same canonical `(B, 101, 31, 2)` displacement tensor for unified `EvaluationEngine` benchmarking across SMART, uPDEt, and PLT.
 
 **In the 2D forging example**, `DieDatasetSurfVolBatchLoader` fills the contract as follows:
 

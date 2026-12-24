@@ -2,7 +2,7 @@
 
 Quick reference for every strategy accepted by [`TrainingEngine.__init__`](../../../src/training/engine.py).  
 For architectural overview and UML diagrams, see [architecture.md](./architecture.md).  
-For subsystem deep-dives, see [model_wrappers/](./model_wrappers/SMARTModelWrapper.md) ([UPDEtModelWrapper.md](./model_wrappers/UPDEtModelWrapper.md)), [SurfVolBatchLoader.md](./batch_loaders/SurfVolBatchLoader.md), and [OptimizerController.md](./optimizers/OptimizerController.md).
+For subsystem deep-dives, see [model_wrappers/](./model_wrappers/SMARTModelWrapper.md) ([UPDEtModelWrapper.md](./model_wrappers/UPDEtModelWrapper.md), [PLTModelWrapper.md](./model_wrappers/PLTModelWrapper.md)), [SurfVolBatchLoader.md](./batch_loaders/SurfVolBatchLoader.md), and [OptimizerController.md](./optimizers/OptimizerController.md).
 
 ```python
 from src.training import (
@@ -28,8 +28,10 @@ from src.training import (
 
 | Role / Interface | Implementation | Submodule | Signature | Summary |
 | :--- | :--- | :--- | :--- | :--- |
+| `ModelWrapper` | [`PLTModelWrapper`](../../../src/training/wrappers/plt_wrapper.py) | `src.training.wrappers` | `(config=None, model_cls=None)` | Dataset-agnostic wrapper encapsulating the Point-Set Local Transformer (PLT). |
 | `ModelWrapper` | [`SMARTModelWrapper`](../../../src/training/wrappers/smart_wrapper.py) | `src.training.wrappers` | `(config=None)` | Dataset-agnostic wrapper encapsulating the SMART surrogate architecture. |
 | `ModelWrapper` | [`UPDEtModelWrapper`](../../../src/training/wrappers/updet_wrapper.py) | `src.training.wrappers` | `(config=None, model_cls=None)` | Dataset-agnostic wrapper encapsulating uPDEt-KNN (PointCloudModel). |
+| `BatchLoader` | [`DieDatasetPointSetBatchLoader`](../../../src/training/batch_loaders.py) | `src.training.batch_loaders` | `(train_samples=None, val_samples=None, test_samples=None, batch_size=32, stats=None, coord_normalization='unit_grid', min_pos=None, max_pos=None, radius=0.075, max_neighbors=48, train_query_points=None, query_seed=0, num_workers=0, pin_memory=False, drop_last=False)` | Concrete ``BatchLoader`` producing ``PointSetBatch`` contracts for 2D forging. |
 | `BatchLoader` | [`DieDatasetSurfVolBatchLoader`](../../../src/training/batch_loaders.py) | `src.training.batch_loaders` | `(train_samples=None, val_samples=None, test_samples=None, batch_size=32, stats=None, min_pos=None, max_pos=None, surface_channels=2, num_workers=0, pin_memory=False, drop_last=False)` | Concrete ``SurfVolBatchLoader`` for the 2D elastoplastic die-forging dataset. |
 | `BatchLoader` | [`StandardBatchLoader`](../../../src/training/batch_loaders.py) | `src.training.batch_loaders` | `(train_samples=None, val_samples=None, test_samples=None, batch_size=32, stats=None, num_workers=0, pin_memory=False, drop_last=False)` | BatchLoader for grid-based neural operators (e.g., FNO, UNet). |
 | `LossEngine` | [`CompositePhysicsLossEngine`](../../../src/training/losses.py) | `src.training.losses` | `(lambda_contact=0.1, eps=1e-07)` | Combines relative L2 empirical loss with physical boundary contact penalties. |
@@ -81,6 +83,7 @@ from src.training import (
 | `BatchLoader` | Produces (`BATCH_TYPE`) | Compatible `ModelWrapper`s |
 | :--- | :--- | :--- |
 | `DieDatasetSurfVolBatchLoader` | [`SurfVolBatch`](../../../src/training/contracts.py) | `SMARTModelWrapper`, `UPDEtModelWrapper` |
+| `DieDatasetPointSetBatchLoader` | [`PointSetBatch`](../../../src/training/contracts.py) | `PLTModelWrapper` |
 | `StandardBatchLoader` | `dict` | Custom dict-based wrappers |
 
 ---

@@ -69,15 +69,19 @@ classDiagram
     SafeguardPolicy <|-- CompositeSafeguardPolicy
     CompositeSafeguardPolicy o-- "1..*" SafeguardPolicy : "AND / OR"
 
-    %% ModelWrapper & BatchLoader (SurfVolBatch contract)
+    %% ModelWrapper & BatchLoader (SurfVolBatch & PointSetBatch contracts)
     ModelWrapper <|-- SMARTModelWrapper
     ModelWrapper <|-- UPDEtModelWrapper
+    ModelWrapper <|-- PLTModelWrapper
     BatchLoader <|-- SurfVolBatchLoader
     SurfVolBatchLoader <|-- DieDatasetSurfVolBatchLoader
+    BatchLoader <|-- DieDatasetPointSetBatchLoader
     BatchLoader <|-- StandardBatchLoader
     SurfVolBatchLoader ..> SurfVolBatch : "produces"
     SMARTModelWrapper ..> SurfVolBatch : "consumes"
     UPDEtModelWrapper ..> SurfVolBatch : "consumes"
+    DieDatasetPointSetBatchLoader ..> PointSetBatch : "produces"
+    PLTModelWrapper ..> PointSetBatch : "consumes"
 
     %% LossEngine
     LossEngine <|-- RelativeL2LossEngine
@@ -111,6 +115,20 @@ classDiagram
         +Dict~str, Tensor~ targets
         +Dict~str, Tensor~ metadata
         +to(device: torch.device) SurfVolBatch
+    }
+
+    class PointSetBatch {
+        <<dataclass>>
+        +Tensor source_coords
+        +Tensor query_coords
+        +Optional~Tensor~ source_values
+        +Optional~Tensor~ source_weights
+        +Optional~Tensor~ condition
+        +Optional~Tensor~ source_neighbor_indices
+        +Optional~Tensor~ query_indices
+        +Dict~str, Tensor~ targets
+        +Dict~str, Tensor~ metadata
+        +to(device: torch.device) PointSetBatch
     }
 
     class ModelWrapper {
