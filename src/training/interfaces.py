@@ -878,6 +878,8 @@ class TelemetryLogger(ABC):
         train_metrics: Dict[str, float],
         val_metrics: Dict[str, float],
         lr: float,
+        elapsed_train_seconds: float = 0.0,
+        cumulative_flops: float = 0.0,
     ) -> None:
         """Notify logger that an epoch and validation evaluation have completed.
 
@@ -893,6 +895,11 @@ class TelemetryLogger(ABC):
             Metrics evaluated on the validation partition.
         lr : float
             Active learning rate at the end of the epoch.
+        elapsed_train_seconds : float, default=0.0
+            Cumulative pure training time in seconds accrued across steps
+            (excluding data loading, validation, and checkpoint I/O).
+        cumulative_flops : float, default=0.0
+            Cumulative pure training FLOPs accrued across completed steps.
         """
         pass
 

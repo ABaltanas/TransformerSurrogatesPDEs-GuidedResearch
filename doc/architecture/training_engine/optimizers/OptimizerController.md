@@ -139,7 +139,7 @@ classDiagram
 | | `CompositeKillSwitch` | Combinator | Runs multiple guards sequentially and forwards `bind_lr_getter()`, `record_step()`, `state_dict()`, and `load_state_dict()`. |
 | **Safeguard (Opt-In)** | `RollbackWeightSafeguard` | Recovery coordinator | Optional DI component on `TrainingEngine(..., safeguard=...)`. Evaluates composable `SafeguardPolicy` mid-epoch and pre-scheduler; restores `best_model.pt`/`latest.pt` weights + optimizer momentum, overrides LR via `scheduler.on_lr_override(...)`, and resets the active shelf. |
 
-> **Mutual Exclusivity:** At CLI and sweep entry points, `EarlyStoppingKillSwitch` and `ConvergenceRateKillSwitch` are mutually exclusive so stopping semantics remain unambiguous.
+> **Mutual Exclusivity:** At CLI and sweep entry points (`scripts/training/runners/cli_helpers.py`), `EarlyStoppingKillSwitch` and `ConvergenceRateKillSwitch` are mutually exclusive, and `--wall-clock-hours` (`WallClockKillSwitch`) and `--max-flops` (`FLOPsKillSwitch`, requiring `--flops-per-step > 0`) are mutually exclusive. Both budget guards compose freely with `--stop-below-min-lr` and epoch-based early stopping, while `--flops-per-step` can also accompany `--wall-clock-hours` so `TrainingEngine` records both `elapsed_train_seconds` and `cumulative_flops` in parallel in `training_metrics.jsonl` and checkpoints (restored on `--resume`). Companion CLI/YAML flags `--warmup-budget-ratio` (mutually exclusive with `--warmup-epochs`) and `--sync-cuda-timing` configure scaled budget warmups and synchronized CUDA step timing without altering existing epoch-based defaults.
 
 ### Policy × Budget Compatibility Matrix
 

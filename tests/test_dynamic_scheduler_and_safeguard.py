@@ -15,11 +15,18 @@ import torch
 import torch.nn as nn
 
 from scripts.training.runners.cli_helpers import (
+    OPTIONAL_BUDGET_KEYS,
     add_dynamic_scheduler_and_safeguard_args,
     build_dynamic_trigger_from_args,
+    build_engine_budget_kwargs,
     build_kill_switch_from_args,
+    build_optimizer_budget_kwargs,
     build_safeguard_from_args,
+    format_dynamic_and_safeguard_audit_lines,
+    restore_compute_telemetry,
+    validate_budget_config,
 )
+from src.training.budgets import FLOPsBudget, WallClockBudget
 from src.training.checkpoints import TorchCheckpointHandler
 from src.training.engine import TrainingEngine
 from src.training.interfaces import (
@@ -33,10 +40,12 @@ from src.training.interfaces import (
 from src.training.optimizers import (
     CompositeKillSwitch,
     EarlyStoppingKillSwitch,
+    FLOPsKillSwitch,
     Lion,
     MinLRKillSwitch,
     OptimizerController,
     OptimizerFactory,
+    WallClockKillSwitch,
 )
 from src.training.safeguards import (
     CompositeSafeguardPolicy,
@@ -809,6 +818,200 @@ def test_cli_helpers_opt_in_safeguard_and_dynamic_builders() -> None:
     assert isinstance(sg, RollbackWeightSafeguard)
     assert isinstance(sg.policy, CompositeSafeguardPolicy)
     assert sg.policy.mode == "or"
+
+
+def test_cli_helpers_budget_defaults_validation_and_builders() -> None:
+    """Verify budget CLI flags, fail-fast validation, builders, audit lines, and resume helper."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--epochs", type=int, default=10000)
+    parser.add_argument("--scheduler", type=str, default="warmup_dynamic")
+    parser.add_argument(
+        "--early-stopping-patience",
+        type=int,
+        default=None,
+        dest="early_stopping_patience",
+    )
+    parser.add_argument(
+        "--convergence-window",
+        type=int,
+        default=None,
+        dest="convergence_window",
+    )
+    parser.add_argument(
+        "--stopping-min-epochs",
+        type=int,
+        default=0,
+        dest="stopping_min_epochs",
+    )
+    add_dynamic_scheduler_and_safeguard_args(parser, include_min_lr=True)
+
+    assert OPTIONAL_BUDGET_KEYS == frozenset(
+        {
+            "wall_clock_hours",
+            "max_flops",
+            "warmup_budget_ratio",
+            "sync_cuda_timing",
+            "flops_per_step",
+        }
+    )
+
+    # 1. Defaults preserve epoch-based behavior and emit no extra budget audit lines
+    args_default = parser.parse_args([])
+    validate_budget_config(args_default)
+    assert args_default.wall_clock_hours is None
+    assert args_default.max_flops is None
+    assert args_default.warmup_budget_ratio is None
+    assert args_default.sync_cuda_timing is False
+    assert args_default.flops_per_step == 0.0
+    assert build_kill_switch_from_args(args_default) is None
+    assert build_optimizer_budget_kwargs(args_default) == {"warmup_budget_ratio": None}
+    assert build_engine_budget_kwargs(args_default) == {
+        "sync_cuda_timing": False,
+        "flops_per_step": 0.0,
+    }
+    default_audit = "\n".join(format_dynamic_and_safeguard_audit_lines(args_default))
+    assert "wall_clock_hours" not in default_audit
+    assert "max_flops" not in default_audit
+    assert "warmup_budget_ratio" not in default_audit
+    assert "sync_cuda_timing" not in default_audit
+    assert "flops_per_step" not in default_audit
+
+    # 2. Wall-clock + parallel flops-per-step + warmup-budget-ratio + MinLR + safeguard
+    args_wc = parser.parse_args(
+        [
+            "--wall-clock-hours",
+            "2.5",
+            "--flops-per-step",
+            "1.5e11",
+            "--warmup-budget-ratio",
+            "0.1",
+            "--sync-cuda-timing",
+            "--stop-below-min-lr",
+            "--safeguard-mode",
+            "val_only",
+        ]
+    )
+    ks_wc = build_kill_switch_from_args(args_wc)
+    assert isinstance(ks_wc, CompositeKillSwitch)
+    assert len(ks_wc.kill_switches) == 2
+    assert isinstance(ks_wc.kill_switches[0], MinLRKillSwitch)
+    assert isinstance(ks_wc.kill_switches[1], WallClockKillSwitch)
+    assert ks_wc.kill_switches[1].max_train_seconds == pytest.approx(9000.0)
+
+    opt_kwargs_wc = build_optimizer_budget_kwargs(args_wc)
+    eng_kwargs_wc = build_engine_budget_kwargs(args_wc)
+    assert opt_kwargs_wc == {"warmup_budget_ratio": 0.1}
+    assert eng_kwargs_wc == {"sync_cuda_timing": True, "flops_per_step": 1.5e11}
+
+    model = nn.Linear(2, 2)
+    ctrl_wc = OptimizerFactory.create(
+        optimizer_type="lion",
+        model_parameters=model.parameters(),
+        lr=1e-4,
+        scheduler_type="warmup_dynamic",
+        epochs=args_wc.epochs,
+        kill_switch=ks_wc,
+        **opt_kwargs_wc,
+    )
+    assert ctrl_wc.scheduler is not None
+    assert isinstance(ctrl_wc.scheduler.stages[0].budget, WallClockBudget)
+    assert ctrl_wc.scheduler.stages[0].budget.max_train_seconds == pytest.approx(900.0)
+
+    # Safeguard warmup protection must not derive 1000 epochs from sentinel epochs=10000
+    sg_wc = build_safeguard_from_args(args_wc, total_epochs=10000)
+    assert sg_wc is not None
+    assert isinstance(sg_wc.policy, CompositeSafeguardPolicy)
+    val_pol = sg_wc.policy.policies[1]
+    assert isinstance(val_pol, ValSpikeSafeguardPolicy)
+    assert val_pol.min_epochs == 0
+
+    wc_audit = "\n".join(format_dynamic_and_safeguard_audit_lines(args_wc))
+    assert "wall_clock_hours:" in wc_audit
+    assert "warmup_budget_ratio:" in wc_audit
+    assert "sync_cuda_timing:" in wc_audit
+    assert "flops_per_step:" in wc_audit
+
+    # 3. FLOPs budget + warmup-budget-ratio -> FLOPsKillSwitch & FLOPsBudget warmup/cosine
+    args_flops = parser.parse_args(
+        [
+            "--scheduler",
+            "warmup_cosine",
+            "--max-flops",
+            "1e14",
+            "--flops-per-step",
+            "1e11",
+            "--warmup-budget-ratio",
+            "0.2",
+        ]
+    )
+    ks_flops = build_kill_switch_from_args(args_flops)
+    assert isinstance(ks_flops, FLOPsKillSwitch)
+    assert ks_flops.max_flops == pytest.approx(1e14)
+    assert ks_flops.flops_per_step == pytest.approx(1e11)
+
+    ctrl_flops = OptimizerFactory.create(
+        optimizer_type="adamw",
+        model_parameters=model.parameters(),
+        lr=1e-4,
+        scheduler_type="warmup_cosine",
+        epochs=args_flops.epochs,
+        kill_switch=ks_flops,
+        **build_optimizer_budget_kwargs(args_flops),
+    )
+    assert ctrl_flops.scheduler is not None
+    assert isinstance(ctrl_flops.scheduler.stages[0].budget, FLOPsBudget)
+    assert isinstance(ctrl_flops.scheduler.stages[1].budget, FLOPsBudget)
+    assert ctrl_flops.scheduler.stages[0].budget.max_flops == pytest.approx(2e13)
+    assert ctrl_flops.scheduler.stages[1].budget.max_flops == pytest.approx(8e13)
+
+    # 4. Mutually exclusive CLI group rejects passing both --wall-clock-hours and --max-flops
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["--wall-clock-hours", "1.0", "--max-flops", "1e12", "--flops-per-step", "1e9"]
+        )
+
+    # 5. Exhaustive validation error matrix
+    with pytest.raises(ValueError, match="Mutually exclusive compute stopping budgets"):
+        validate_budget_config(
+            {"wall_clock_hours": 1.0, "max_flops": 1e12, "flops_per_step": 1e9}
+        )
+    with pytest.raises(ValueError, match="wall_clock_hours"):
+        validate_budget_config({"wall_clock_hours": 0.0})
+    with pytest.raises(ValueError, match="wall_clock_hours"):
+        validate_budget_config({"wall_clock_hours": float("nan")})
+    with pytest.raises(ValueError, match="max_flops"):
+        validate_budget_config({"max_flops": -10.0, "flops_per_step": 1.0})
+    with pytest.raises(ValueError, match="max_flops requires flops_per_step > 0.0"):
+        validate_budget_config({"max_flops": 1e12, "flops_per_step": 0.0})
+    with pytest.raises(ValueError, match="warmup_budget_ratio"):
+        validate_budget_config({"warmup_budget_ratio": 1.0})
+    with pytest.raises(ValueError, match="warmup_budget_ratio"):
+        validate_budget_config({"warmup_budget_ratio": 0.0})
+    with pytest.raises(ValueError, match="Mutually exclusive warmup settings"):
+        validate_budget_config({"warmup_epochs": 10, "warmup_budget_ratio": 0.1})
+    with pytest.raises(ValueError, match="flops_per_step"):
+        validate_budget_config({"flops_per_step": -1.0})
+    with pytest.raises(ValueError, match="sync_cuda_timing"):
+        validate_budget_config({"sync_cuda_timing": "yes"})
+
+    # 6. restore_compute_telemetry helper delegates cleanly and ignores None
+    class _DummyEngine:
+        def __init__(self) -> None:
+            self.restored: Optional[Dict[str, Any]] = None
+
+        def load_compute_telemetry(self, payload: Dict[str, Any]) -> None:
+            self.restored = payload
+
+    dummy_engine = _DummyEngine()
+    restore_compute_telemetry(dummy_engine, None)
+    assert dummy_engine.restored is None
+    restore_compute_telemetry(
+        dummy_engine, {"elapsed_train_seconds": 12.5, "cumulative_flops": 3e9}
+    )
+    assert dummy_engine.restored == {
+        "elapsed_train_seconds": 12.5,
+        "cumulative_flops": 3e9,
+    }
 
 
 # ==============================================================================

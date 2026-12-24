@@ -1,6 +1,7 @@
 """Orchestrator for surrogate model training, validation, and optimization."""
 
 import inspect
+import math
 import time
 from typing import Any, Dict, Optional
 
@@ -98,8 +99,11 @@ class TrainingEngine:
         sync_cuda_timing: bool = False,
         flops_per_step: float = 0.0,
     ) -> None:
-        if float(flops_per_step) < 0.0:
-            raise ValueError(f"flops_per_step must be >= 0.0, got {flops_per_step}")
+        flops_per_step_val = float(flops_per_step)
+        if not math.isfinite(flops_per_step_val) or flops_per_step_val < 0.0:
+            raise ValueError(
+                f"flops_per_step must be finite and >= 0.0, got {flops_per_step}"
+            )
         actual_batch_type = getattr(batch_loader, "BATCH_TYPE", None)
         expected_batch_type = getattr(model_wrapper, "EXPECTED_BATCH_TYPE", None)
         if not isinstance(actual_batch_type, type) or not isinstance(
@@ -128,12 +132,77 @@ class TrainingEngine:
         self.use_amp = use_amp
         self.safeguard: Optional[RollbackWeightSafeguard] = safeguard
         self.sync_cuda_timing: bool = bool(sync_cuda_timing)
-        self.flops_per_step: float = float(flops_per_step)
+        self.flops_per_step: float = flops_per_step_val
+        self.elapsed_train_seconds: float = 0.0
+        self.cumulative_flops: float = 0.0
 
         epoch_step_params = inspect.signature(optimizer.epoch_step).parameters
         self._optimizer_accepts_train_metric: bool = (
             "train_metric" in epoch_step_params
         )
+        end_epoch_params = inspect.signature(logger.end_epoch).parameters
+        has_logger_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in end_epoch_params.values()
+        )
+        self._logger_accepts_compute_telemetry: bool = has_logger_var_kw or (
+            "elapsed_train_seconds" in end_epoch_params
+            and "cumulative_flops" in end_epoch_params
+        )
+
+    def get_compute_telemetry(self) -> Dict[str, float]:
+        """Return accumulated pure-training compute telemetry counters.
+
+        Returns
+        -------
+        Dict[str, float]
+            Dictionary containing ``elapsed_train_seconds`` and
+            ``cumulative_flops``.
+        """
+        return {
+            "elapsed_train_seconds": float(self.elapsed_train_seconds),
+            "cumulative_flops": float(self.cumulative_flops),
+        }
+
+    def load_compute_telemetry(self, checkpoint: Dict[str, Any]) -> None:
+        """Restore persisted pure-training compute counters from a checkpoint payload.
+
+        Legacy checkpoints lacking these keys are handled gracefully by leaving
+        the corresponding counters unchanged.
+
+        Parameters
+        ----------
+        checkpoint : Dict[str, Any]
+            Checkpoint payload dictionary loaded from disk.
+
+        Raises
+        ------
+        ValueError
+            If persisted telemetry values are negative or non-finite.
+        """
+        if (
+            "elapsed_train_seconds" in checkpoint
+            and checkpoint["elapsed_train_seconds"] is not None
+        ):
+            elapsed_val = float(checkpoint["elapsed_train_seconds"])
+            if not math.isfinite(elapsed_val) or elapsed_val < 0.0:
+                raise ValueError(
+                    "elapsed_train_seconds must be finite and >= 0.0, "
+                    f"got {checkpoint['elapsed_train_seconds']}"
+                )
+            self.elapsed_train_seconds = elapsed_val
+
+        if (
+            "cumulative_flops" in checkpoint
+            and checkpoint["cumulative_flops"] is not None
+        ):
+            flops_val = float(checkpoint["cumulative_flops"])
+            if not math.isfinite(flops_val) or flops_val < 0.0:
+                raise ValueError(
+                    "cumulative_flops must be finite and >= 0.0, "
+                    f"got {checkpoint['cumulative_flops']}"
+                )
+            self.cumulative_flops = flops_val
 
     def train(
         self,
@@ -223,7 +292,7 @@ class TrainingEngine:
                     current_lr = self.optimizer.get_learning_rate()
                     stop_reason = str(stop_exc)
                     stopped_epoch = epoch
-                    self.logger.end_epoch(
+                    self._log_end_epoch(
                         epoch,
                         epochs,
                         train_metrics,
@@ -252,7 +321,7 @@ class TrainingEngine:
                     f"(rollback {event['rollback_index']}/"
                     f"{self.safeguard.max_rollbacks})."
                 )
-                self.logger.end_epoch(
+                self._log_end_epoch(
                     epoch,
                     epochs,
                     train_metrics,
@@ -284,7 +353,7 @@ class TrainingEngine:
                 current_lr = self.optimizer.get_learning_rate()
                 stop_reason = str(stop_exc)
                 stopped_epoch = epoch
-                self.logger.end_epoch(
+                self._log_end_epoch(
                     epoch,
                     epochs,
                     train_metrics,
@@ -311,7 +380,7 @@ class TrainingEngine:
                 break
 
             # 4. Telemetry logging and progress report
-            self.logger.end_epoch(
+            self._log_end_epoch(
                 epoch,
                 epochs,
                 train_metrics,
@@ -338,6 +407,8 @@ class TrainingEngine:
         summary: Dict[str, Any] = {
             "best_val_loss": best_val_loss,
             "best_checkpoint": self.checkpointer.get_best_checkpoint_path(),
+            "elapsed_train_seconds": float(self.elapsed_train_seconds),
+            "cumulative_flops": float(self.cumulative_flops),
         }
         if self.safeguard is not None:
             summary["rollback_count"] = self.safeguard.rollback_count
@@ -348,11 +419,41 @@ class TrainingEngine:
             summary["stop_reason"] = stop_reason
         return summary
 
+    def _log_end_epoch(
+        self,
+        epoch: int,
+        total_epochs: int,
+        train_metrics: Dict[str, float],
+        val_metrics: Dict[str, float],
+        lr: float,
+    ) -> None:
+        """Emit end-of-epoch telemetry, forwarding compute counters when supported."""
+        if self._logger_accepts_compute_telemetry:
+            self.logger.end_epoch(
+                epoch,
+                total_epochs,
+                train_metrics,
+                val_metrics,
+                lr,
+                elapsed_train_seconds=self.elapsed_train_seconds,
+                cumulative_flops=self.cumulative_flops,
+            )
+        else:
+            self.logger.end_epoch(
+                epoch,
+                total_epochs,
+                train_metrics,
+                val_metrics,
+                lr,
+            )
+
     def _collect_save_states(self) -> Dict[str, Any]:
-        """Collect optimizer and optional safeguard state dictionaries for checkpointing."""
+        """Collect optimizer, compute telemetry, and optional safeguard states."""
         save_states: Dict[str, Any] = {}
         if hasattr(self.optimizer, "get_state_dict"):
             save_states = dict(self.optimizer.get_state_dict())
+        save_states["elapsed_train_seconds"] = float(self.elapsed_train_seconds)
+        save_states["cumulative_flops"] = float(self.cumulative_flops)
         if self.safeguard is not None:
             save_states["safeguard_state_dict"] = self.safeguard.state_dict()
         return save_states
@@ -415,6 +516,9 @@ class TrainingEngine:
             if sync_cuda:
                 torch.cuda.synchronize(device)
             train_seconds = time.perf_counter() - step_start
+
+            self.elapsed_train_seconds += float(train_seconds)
+            self.cumulative_flops += self.flops_per_step
 
             if hasattr(self.optimizer, "record_step_budget"):
                 self.optimizer.record_step_budget(

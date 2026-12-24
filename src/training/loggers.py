@@ -1,5 +1,6 @@
 """Telemetry and progress monitoring observers for surrogate model training."""
 
+import inspect
 import json
 from pathlib import Path
 import time
@@ -7,6 +8,14 @@ from typing import Dict, List, Optional
 import torch
 
 from src.training.interfaces import TelemetryLogger
+
+
+def _logger_accepts_compute_telemetry(logger: TelemetryLogger) -> bool:
+    """Return True if ``logger.end_epoch`` accepts parallel compute telemetry kwargs."""
+    params = inspect.signature(logger.end_epoch).parameters
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return True
+    return "elapsed_train_seconds" in params and "cumulative_flops" in params
 
 
 class CliProgressMonitor(TelemetryLogger):
@@ -95,8 +104,11 @@ class CliProgressMonitor(TelemetryLogger):
         train_metrics: Dict[str, float],
         val_metrics: Dict[str, float],
         lr: float,
+        elapsed_train_seconds: float = 0.0,
+        cumulative_flops: float = 0.0,
     ) -> None:
         """Render end-of-epoch summary with overall training ETA."""
+        del elapsed_train_seconds, cumulative_flops
         epoch_duration = time.time() - self.epoch_start_time
         total_elapsed = time.time() - self.job_start_time
 
@@ -155,8 +167,10 @@ class JsonMetricsLogger(TelemetryLogger):
         train_metrics: Dict[str, float],
         val_metrics: Dict[str, float],
         lr: float,
+        elapsed_train_seconds: float = 0.0,
+        cumulative_flops: float = 0.0,
     ) -> None:
-        """Write an epoch record to disk."""
+        """Write an epoch record (including parallel compute telemetry) to disk."""
         record = {
             "epoch": epoch,
             "total_epochs": total_epochs,
@@ -164,6 +178,8 @@ class JsonMetricsLogger(TelemetryLogger):
             "train": train_metrics,
             "val": val_metrics,
             "lr": lr,
+            "elapsed_train_seconds": float(elapsed_train_seconds),
+            "cumulative_flops": float(cumulative_flops),
         }
         with open(self.log_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")
@@ -199,9 +215,22 @@ class CompositeTelemetryLogger(TelemetryLogger):
         train_metrics: Dict[str, float],
         val_metrics: Dict[str, float],
         lr: float,
+        elapsed_train_seconds: float = 0.0,
+        cumulative_flops: float = 0.0,
     ) -> None:
         for logger in self.loggers:
-            logger.end_epoch(epoch, total_epochs, train_metrics, val_metrics, lr)
+            if _logger_accepts_compute_telemetry(logger):
+                logger.end_epoch(
+                    epoch,
+                    total_epochs,
+                    train_metrics,
+                    val_metrics,
+                    lr,
+                    elapsed_train_seconds=elapsed_train_seconds,
+                    cumulative_flops=cumulative_flops,
+                )
+            else:
+                logger.end_epoch(epoch, total_epochs, train_metrics, val_metrics, lr)
 
     def close(self) -> None:
         for logger in self.loggers:

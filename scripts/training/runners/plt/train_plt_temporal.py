@@ -36,10 +36,14 @@ from scripts.training.runners.cli_helpers import (
     SCHEDULER_CHOICES,
     add_dynamic_scheduler_and_safeguard_args,
     build_dynamic_trigger_from_args,
+    build_engine_budget_kwargs,
     build_kill_switch_from_args,
+    build_optimizer_budget_kwargs,
     build_safeguard_from_args,
     format_dynamic_and_safeguard_audit_lines,
+    restore_compute_telemetry,
     restore_safeguard_state,
+    validate_budget_config,
 )
 from src.training import (
     CliProgressMonitor,
@@ -391,6 +395,14 @@ def write_parametros_txt(
             )
         if duration_s is not None:
             lines.append(f"  Elapsed Wall-Clock Time:      {duration_s:.1f} s")
+        if summary and "elapsed_train_seconds" in summary:
+            lines.append(
+                f"  Pure Training Time:           {summary['elapsed_train_seconds']:.1f} s"
+            )
+        if summary and float(summary.get("cumulative_flops", 0.0)) > 0.0:
+            lines.append(
+                f"  Cumulative FLOPs:             {summary['cumulative_flops']:.4e}"
+            )
         if summary and "best_checkpoint" in summary:
             lines.append(f"  Best Checkpoint Path:         {summary['best_checkpoint']}")
         if summary and "rollback_count" in summary:
@@ -411,6 +423,7 @@ def write_parametros_txt(
 def main() -> None:
     """Execute time-conditioned PLT surrogate model training workflow."""
     args = parse_args()
+    validate_budget_config(args)
 
     # 1. Reproducibility & Hardware Validation
     torch.manual_seed(args.seed)
@@ -569,9 +582,11 @@ def main() -> None:
         warmup_epochs=args.warmup_epochs,
         dynamic_trigger=dynamic_trigger,
         lr_decay_factor=args.lr_decay_factor,
+        **build_optimizer_budget_kwargs(args),
     )
     safeguard = build_safeguard_from_args(args, total_epochs=scheduler_epochs)
 
+    resumed_payload: Optional[Dict[str, Any]] = None
     if args.resume is not None:
         ckpt_target = Path(args.resume)
         if not ckpt_target.is_absolute() and not ckpt_target.exists():
@@ -585,6 +600,7 @@ def main() -> None:
 
         print(f"\nResuming training from checkpoint: {ckpt_target}")
         loaded_payload = checkpointer.load_checkpoint(ckpt_target, torch_module)
+        resumed_payload = loaded_payload
         resumed_epoch = loaded_payload.get("epoch", 0)
         start_epoch = resumed_epoch + 1
 
@@ -622,7 +638,9 @@ def main() -> None:
         logger=composite_logger,
         use_amp=False,
         safeguard=safeguard,
+        **build_engine_budget_kwargs(args),
     )
+    restore_compute_telemetry(engine, resumed_payload)
 
     # 7. Execute Training Loop
     training_start_time = time.time()

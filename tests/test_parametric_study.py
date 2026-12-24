@@ -716,3 +716,155 @@ def test_parametric_dynamic_scheduler_and_safeguard_cli_forwarding() -> None:
             validate_smart_run_config({"lr_decay_factor": 1.5})
 
 
+def test_parametric_budget_config_validation_and_cli_forwarding() -> None:
+    """Verify SMART, uPDEt, and PLT sweeps accept, validate, and forward all 5 budget keys."""
+    from scripts.training.runners.plt.run_parametric_study_temporal import (
+        build_train_command as build_plt_cmd,
+        load_sweep_config as load_plt_sweep_config,
+        validate_plt_run_config,
+    )
+    from scripts.training.runners.smart.run_parametric_study_temporal import (
+        build_train_command as build_smart_cmd,
+        load_sweep_config as load_smart_sweep_config,
+        validate_smart_run_config,
+    )
+    from scripts.training.runners.updet.run_parametric_study_temporal import (
+        build_train_command as build_updet_cmd,
+        load_sweep_config as load_updet_sweep_config,
+        validate_updet_run_config,
+    )
+
+    repo_root = Path(__file__).resolve().parents[1]
+    smart_yaml = (
+        repo_root / "scripts" / "training" / "runners" / "smart" / "config" / "sweep_config.yaml"
+    )
+    updet_yaml = (
+        repo_root / "scripts" / "training" / "runners" / "updet" / "config" / "sweep_config.yaml"
+    )
+    plt_yaml = (
+        repo_root / "scripts" / "training" / "runners" / "plt" / "config" / "sweep_config.yaml"
+    )
+
+    _, _, smart_static = load_smart_sweep_config(smart_yaml)
+    _, _, updet_static = load_updet_sweep_config(updet_yaml)
+    _, _, plt_static = load_plt_sweep_config(plt_yaml)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        models_dir = tmp / "run_budget"
+        models_dir.mkdir(parents=True)
+
+        # 1. All 3 sweep loaders accept the 5 optional budget keys in JSON/YAML
+        for name, base_static, loader_fn in (
+            ("smart", {**smart_static, "latent_dim": 128, "num_blocks": 3}, load_smart_sweep_config),
+            ("updet", {**updet_static, "batch_size": 16}, load_updet_sweep_config),
+            ("plt", {**plt_static, "train_query_points": None}, load_plt_sweep_config),
+        ):
+            cfg_path = tmp / f"{name}_budget.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "experiment_name": f"{name}_budget_exp",
+                        "custom_combinations": [
+                            {"wall_clock_hours": 2.0, "flops_per_step": 1.2e11},
+                            {"max_flops": 5.0e14, "flops_per_step": 1.2e11},
+                        ],
+                        "static_parameters": {
+                            **base_static,
+                            "warmup_budget_ratio": 0.1,
+                            "sync_cuda_timing": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            exp_name, combos, static_out = loader_fn(cfg_path)
+            assert exp_name == f"{name}_budget_exp"
+            assert combos is not None and len(combos) == 2
+            assert static_out["warmup_budget_ratio"] == pytest.approx(0.1)
+            assert static_out["sync_cuda_timing"] is True
+
+        # 2. Subprocess CLI forwarding across SMART, uPDEt, and PLT
+        common_paths = {
+            "data_dir": Path("data/processed/ds_plasticity_temporal"),
+            "models_dir": models_dir,
+            "results_dir": Path("results/TrainingAnalysis"),
+            "device": "cpu",
+        }
+        smart_run = {
+            **smart_static,
+            **common_paths,
+            "latent_dim": 128,
+            "num_blocks": 3,
+            "wall_clock_hours": 4.0,
+            "warmup_budget_ratio": 0.1,
+            "sync_cuda_timing": True,
+            "flops_per_step": 2.5e11,
+        }
+        cmd_s = build_smart_cmd(smart_run, python_executable="python")
+        assert cmd_s[cmd_s.index("--wall-clock-hours") + 1] == "4.0"
+        assert cmd_s[cmd_s.index("--warmup-budget-ratio") + 1] == "0.1"
+        assert cmd_s[cmd_s.index("--flops-per-step") + 1] == str(2.5e11)
+        assert "--sync-cuda-timing" in cmd_s
+        assert "--max-flops" not in cmd_s
+
+        updet_run = {
+            **updet_static,
+            **common_paths,
+            "batch_size": 16,
+            "max_flops": 1.0e15,
+            "warmup_budget_ratio": 0.15,
+            "flops_per_step": 5.0e11,
+        }
+        cmd_u = build_updet_cmd(updet_run, python_executable="python")
+        assert cmd_u[cmd_u.index("--max-flops") + 1] == str(1.0e15)
+        assert cmd_u[cmd_u.index("--warmup-budget-ratio") + 1] == "0.15"
+        assert cmd_u[cmd_u.index("--flops-per-step") + 1] == str(5.0e11)
+        assert "--wall-clock-hours" not in cmd_u
+        assert "--sync-cuda-timing" not in cmd_u
+
+        plt_run = {
+            **plt_static,
+            **common_paths,
+            "train_query_points": 512,
+            "wall_clock_hours": 6.0,
+            "warmup_budget_ratio": 0.1,
+            "sync_cuda_timing": True,
+            "flops_per_step": 3.0e11,
+        }
+        cmd_p = build_plt_cmd(plt_run, python_executable="python")
+        assert cmd_p[cmd_p.index("--wall-clock-hours") + 1] == "6.0"
+        assert cmd_p[cmd_p.index("--warmup-budget-ratio") + 1] == "0.1"
+        assert cmd_p[cmd_p.index("--flops-per-step") + 1] == str(3.0e11)
+        assert "--sync-cuda-timing" in cmd_p
+
+        # 3. Legacy configs without budget keys emit zero budget flags
+        legacy_plt_cmd = build_plt_cmd(
+            {**plt_static, **common_paths, "train_query_points": None},
+            python_executable="python",
+        )
+        for flag in (
+            "--wall-clock-hours",
+            "--max-flops",
+            "--warmup-budget-ratio",
+            "--sync-cuda-timing",
+            "--flops-per-step",
+        ):
+            assert flag not in legacy_plt_cmd
+
+        # 4. Invalid budget combinations fail fast in validate_*_run_config
+        with pytest.raises(ValueError, match="Mutually exclusive compute stopping budgets"):
+            validate_smart_run_config(
+                {**smart_run, "max_flops": 1e14}
+            )
+        with pytest.raises(ValueError, match="max_flops requires flops_per_step > 0.0"):
+            validate_updet_run_config(
+                {**updet_run, "flops_per_step": 0.0}
+            )
+        with pytest.raises(ValueError, match="Mutually exclusive warmup settings"):
+            validate_plt_run_config(
+                {**plt_run, "warmup_epochs": 10}
+            )
+
+
+

@@ -2,10 +2,12 @@
 
 Centralizes configuration parsing and object construction for:
 - Composable ``DynamicLRScheduler`` + ``PowerLawGainTrigger`` + ``MinLRKillSwitch``
+- Compute-budget scheduling & stopping (``WallClockKillSwitch``, ``FLOPsKillSwitch``,
+  ``warmup_budget_ratio``, ``sync_cuda_timing``, ``flops_per_step``)
 - Opt-in ``RollbackWeightSafeguard`` presets (``val_and_train``, ``val_only``,
   ``divergence_only``, or disabled ``none``)
 
-All training scripts (uPDEt/SMART x temporal/final-step) and parametric study
+All training scripts (uPDEt/SMART/PLT x temporal/final-step) and parametric study
 runners share these helpers to guarantee uniform CLI flags, validation rules,
 and ``parametros.txt`` audit formatting.
 """
@@ -13,6 +15,7 @@ and ``parametros.txt`` audit formatting.
 from __future__ import annotations
 
 import argparse
+import math
 from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Optional, Tuple
 
 if TYPE_CHECKING:
@@ -40,25 +43,101 @@ SAFEGUARD_MODE_CHOICES: Tuple[str, ...] = (
 
 SAFEGUARD_RESTORE_CHOICES: Tuple[str, ...] = ("best", "latest")
 
-OPTIONAL_DYNAMIC_AND_SAFEGUARD_KEYS: FrozenSet[str] = frozenset(
+OPTIONAL_BUDGET_KEYS: FrozenSet[str] = frozenset(
     {
-        "warmup_epochs",
-        "powerlaw_horizon",
-        "powerlaw_min_gain",
-        "powerlaw_consecutive",
-        "powerlaw_min_shelf",
-        "powerlaw_max_window",
-        "powerlaw_skip",
-        "lr_decay_factor",
-        "stop_below_min_lr",
-        "safeguard_mode",
-        "safeguard_val_median_factor",
-        "safeguard_val_best_factor",
-        "safeguard_train_median_factor",
-        "safeguard_max_rollbacks",
-        "safeguard_restore_source",
+        "wall_clock_hours",
+        "max_flops",
+        "warmup_budget_ratio",
+        "sync_cuda_timing",
+        "flops_per_step",
     }
 )
+
+OPTIONAL_DYNAMIC_AND_SAFEGUARD_KEYS: FrozenSet[str] = (
+    frozenset(
+        {
+            "warmup_epochs",
+            "powerlaw_horizon",
+            "powerlaw_min_gain",
+            "powerlaw_consecutive",
+            "powerlaw_min_shelf",
+            "powerlaw_max_window",
+            "powerlaw_skip",
+            "lr_decay_factor",
+            "stop_below_min_lr",
+            "safeguard_mode",
+            "safeguard_val_median_factor",
+            "safeguard_val_best_factor",
+            "safeguard_train_median_factor",
+            "safeguard_max_rollbacks",
+            "safeguard_restore_source",
+        }
+    )
+    | OPTIONAL_BUDGET_KEYS
+)
+
+
+def add_budget_args(parser: argparse.ArgumentParser) -> None:
+    """Register compute-budget scheduling, stopping, and telemetry CLI arguments.
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        Target argument parser to extend in-place.
+    """
+    budget_group = parser.add_mutually_exclusive_group()
+    budget_group.add_argument(
+        "--wall-clock-hours",
+        type=float,
+        default=None,
+        dest="wall_clock_hours",
+        help=(
+            "Pure training wall-clock time budget in hours (> 0.0). Attaches "
+            "WallClockKillSwitch (mutually exclusive with --max-flops)."
+        ),
+    )
+    budget_group.add_argument(
+        "--max-flops",
+        type=float,
+        default=None,
+        dest="max_flops",
+        help=(
+            "Cumulative FLOPs compute budget (> 0.0). Attaches FLOPsKillSwitch "
+            "and requires --flops-per-step > 0 (mutually exclusive with "
+            "--wall-clock-hours)."
+        ),
+    )
+    parser.add_argument(
+        "--warmup-budget-ratio",
+        type=float,
+        default=None,
+        dest="warmup_budget_ratio",
+        help=(
+            "Fraction in (0, 1) scaling the active compute budget (from a "
+            "budget KillSwitch or total epochs) into the linear warmup stage "
+            "(mutually exclusive with --warmup-epochs)."
+        ),
+    )
+    parser.add_argument(
+        "--sync-cuda-timing",
+        action="store_true",
+        dest="sync_cuda_timing",
+        help=(
+            "Synchronize CUDA around each pure training step before reading "
+            "perf_counter() for accurate GPU wall-clock timing (default: False)."
+        ),
+    )
+    parser.add_argument(
+        "--flops-per-step",
+        type=float,
+        default=0.0,
+        dest="flops_per_step",
+        help=(
+            "Measured or estimated FLOPs per optimizer step (>= 0.0). Forwarded "
+            "to TrainingEngine for parallel cumulative_flops telemetry and to "
+            "FLOPsKillSwitch (default: 0.0)."
+        ),
+    )
 
 
 def add_dynamic_scheduler_and_safeguard_args(
@@ -217,6 +296,7 @@ def add_dynamic_scheduler_and_safeguard_args(
         dest="safeguard_restore_source",
         help="Checkpoint source restored on rollback: 'best' or 'latest' (default: 'best').",
     )
+    add_budget_args(parser)
 
 
 def build_kill_switch_from_args(args: argparse.Namespace) -> Optional[KillSwitch]:
@@ -232,11 +312,15 @@ def build_kill_switch_from_args(args: argparse.Namespace) -> Optional[KillSwitch
     Optional[KillSwitch]
         Configured kill switch instance, or ``None`` if no stopping guards were requested.
     """
+    validate_budget_config(args)
+
     from src.training import (
         CompositeKillSwitch,
         ConvergenceRateKillSwitch,
         EarlyStoppingKillSwitch,
+        FLOPsKillSwitch,
         MinLRKillSwitch,
+        WallClockKillSwitch,
     )
 
     switches: List[KillSwitch] = []
@@ -261,11 +345,68 @@ def build_kill_switch_from_args(args: argparse.Namespace) -> Optional[KillSwitch
     if getattr(args, "stop_below_min_lr", False):
         switches.append(MinLRKillSwitch(min_lr=getattr(args, "min_lr", 1e-6)))
 
+    wall_clock_hours = getattr(args, "wall_clock_hours", None)
+    if wall_clock_hours is not None:
+        switches.append(
+            WallClockKillSwitch(max_train_seconds=float(wall_clock_hours) * 3600.0)
+        )
+
+    max_flops = getattr(args, "max_flops", None)
+    if max_flops is not None:
+        flops_per_step = float(getattr(args, "flops_per_step", 0.0) or 0.0)
+        switches.append(
+            FLOPsKillSwitch(
+                max_flops=float(max_flops),
+                flops_per_step=flops_per_step,
+            )
+        )
+
     if not switches:
         return None
     if len(switches) == 1:
         return switches[0]
     return CompositeKillSwitch(switches)
+
+
+def build_optimizer_budget_kwargs(args: argparse.Namespace) -> Dict[str, Any]:
+    """Extract validated compute-budget keyword arguments for ``OptimizerFactory.create``.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed CLI arguments from a training runner script.
+
+    Returns
+    -------
+    Dict[str, Any]
+        Keyword arguments dictionary containing ``warmup_budget_ratio``.
+    """
+    validate_budget_config(args)
+    return {
+        "warmup_budget_ratio": _get_field(args, "warmup_budget_ratio", None),
+    }
+
+
+def build_engine_budget_kwargs(args: argparse.Namespace) -> Dict[str, Any]:
+    """Extract validated compute-timing and FLOPs keyword arguments for ``TrainingEngine``.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed CLI arguments from a training runner script.
+
+    Returns
+    -------
+    Dict[str, Any]
+        Keyword arguments dictionary containing ``sync_cuda_timing`` and
+        ``flops_per_step``.
+    """
+    validate_budget_config(args)
+    raw_flops = _get_field(args, "flops_per_step", 0.0)
+    return {
+        "sync_cuda_timing": bool(_get_field(args, "sync_cuda_timing", False)),
+        "flops_per_step": float(raw_flops) if raw_flops is not None else 0.0,
+    }
 
 
 def build_dynamic_trigger_from_args(
@@ -339,12 +480,22 @@ def build_safeguard_from_args(
     )
 
     warmup_epochs_arg = getattr(args, "warmup_epochs", None)
+    warmup_budget_ratio_arg = getattr(args, "warmup_budget_ratio", None)
+    has_compute_budget = (
+        getattr(args, "wall_clock_hours", None) is not None
+        or getattr(args, "max_flops", None) is not None
+    )
     scheduler_name = getattr(args, "scheduler", None)
     if warmup_epochs_arg is not None:
         warmup_protect = max(0, int(warmup_epochs_arg))
+    elif has_compute_budget:
+        warmup_protect = max(0, int(getattr(args, "stopping_min_epochs", 0)))
     elif scheduler_name in ("warmup_dynamic", "warmup_cosine"):
         eff_epochs = int(total_epochs if total_epochs is not None else args.epochs)
-        warmup_protect = max(1, int(eff_epochs * 0.1))
+        if warmup_budget_ratio_arg is not None:
+            warmup_protect = max(1, int(round(eff_epochs * float(warmup_budget_ratio_arg))))
+        else:
+            warmup_protect = max(1, int(eff_epochs * 0.1))
     else:
         warmup_protect = 0
 
@@ -413,11 +564,68 @@ def restore_safeguard_state(
         safeguard.load_state_dict(saved_state)
 
 
+def restore_compute_telemetry(
+    engine: Any,
+    loaded_payload: Optional[Dict[str, Any]],
+) -> None:
+    """Restore persisted pure-training compute counters onto ``TrainingEngine``.
+
+    Parameters
+    ----------
+    engine : Any
+        ``TrainingEngine`` instance exposing ``load_compute_telemetry``.
+    loaded_payload : Optional[Dict[str, Any]]
+        Checkpoint dictionary returned by ``checkpointer.load_checkpoint``, or
+        ``None`` for fresh runs.
+    """
+    if engine is None or not isinstance(loaded_payload, dict):
+        return
+    if hasattr(engine, "load_compute_telemetry"):
+        engine.load_compute_telemetry(loaded_payload)
+
+
 def _get_field(source: Any, key: str, default: Any = None) -> Any:
     """Read an attribute from an argparse.Namespace or key from a dict."""
     if isinstance(source, dict):
         return source.get(key, default)
     return getattr(source, key, default)
+
+
+def format_budget_audit_lines(source: Any) -> List[str]:
+    """Format compute-budget and pure-training telemetry settings for ``parametros.txt``.
+
+    Only emits lines when budget or parallel telemetry parameters are active so
+    legacy epoch-based run audits remain unchanged.
+
+    Parameters
+    ----------
+    source : Any
+        Either an ``argparse.Namespace`` or a run configuration ``dict``.
+
+    Returns
+    -------
+    List[str]
+        Formatted audit lines ready to append to ``parametros.txt``.
+    """
+    lines: List[str] = []
+    wall_clock_hours = _get_field(source, "wall_clock_hours", None)
+    max_flops = _get_field(source, "max_flops", None)
+    warmup_budget_ratio = _get_field(source, "warmup_budget_ratio", None)
+    sync_cuda_timing = bool(_get_field(source, "sync_cuda_timing", False))
+    raw_flops_per_step = _get_field(source, "flops_per_step", 0.0)
+    flops_per_step = float(raw_flops_per_step) if raw_flops_per_step is not None else 0.0
+
+    if wall_clock_hours is not None:
+        lines.append(f"  wall_clock_hours:             {wall_clock_hours}")
+    if max_flops is not None:
+        lines.append(f"  max_flops:                    {max_flops}")
+    if warmup_budget_ratio is not None:
+        lines.append(f"  warmup_budget_ratio:          {warmup_budget_ratio}")
+    if sync_cuda_timing or wall_clock_hours is not None:
+        lines.append(f"  sync_cuda_timing:             {sync_cuda_timing}")
+    if flops_per_step > 0.0 or max_flops is not None:
+        lines.append(f"  flops_per_step:               {flops_per_step}")
+    return lines
 
 
 def format_dynamic_and_safeguard_audit_lines(source: Any) -> List[str]:
@@ -460,6 +668,8 @@ def format_dynamic_and_safeguard_audit_lines(source: Any) -> List[str]:
     if stop_below_min_lr:
         lines.append(f"  stop_below_min_lr:            {stop_below_min_lr}")
 
+    lines.extend(format_budget_audit_lines(source))
+
     safeguard_mode = _get_field(source, "safeguard_mode", "none") or "none"
     lines.append(f"  safeguard_mode:               {safeguard_mode}")
     if safeguard_mode != "none":
@@ -473,6 +683,97 @@ def format_dynamic_and_safeguard_audit_lines(source: Any) -> List[str]:
             ]
         )
     return lines
+
+
+def validate_budget_config(source: Any) -> None:
+    """Validate compute-budget scheduling, stopping, and telemetry parameters.
+
+    Accepts either a sweep configuration ``dict`` or a parsed
+    ``argparse.Namespace``.
+
+    Parameters
+    ----------
+    source : Any
+        Configuration mapping or CLI argument namespace.
+
+    Raises
+    ------
+    ValueError
+        If any budget parameter is out of bounds or mutually inconsistent.
+    """
+    wall_clock_hours = _get_field(source, "wall_clock_hours", None)
+    max_flops = _get_field(source, "max_flops", None)
+    warmup_budget_ratio = _get_field(source, "warmup_budget_ratio", None)
+    warmup_epochs = _get_field(source, "warmup_epochs", None)
+    sync_cuda_timing = _get_field(source, "sync_cuda_timing", None)
+    flops_per_step = _get_field(source, "flops_per_step", None)
+
+    if wall_clock_hours is not None and max_flops is not None:
+        raise ValueError(
+            "Mutually exclusive compute stopping budgets: configure either "
+            "'wall_clock_hours' OR 'max_flops', not both."
+        )
+
+    if wall_clock_hours is not None:
+        if isinstance(wall_clock_hours, bool):
+            raise ValueError(
+                f"wall_clock_hours must be a positive number, got {wall_clock_hours!r}."
+            )
+        wc_val = float(wall_clock_hours)
+        if not math.isfinite(wc_val) or wc_val <= 0.0:
+            raise ValueError(
+                f"wall_clock_hours must be finite and > 0.0, got {wall_clock_hours}."
+            )
+
+    if max_flops is not None:
+        if isinstance(max_flops, bool):
+            raise ValueError(
+                f"max_flops must be a positive number, got {max_flops!r}."
+            )
+        mf_val = float(max_flops)
+        if not math.isfinite(mf_val) or mf_val <= 0.0:
+            raise ValueError(
+                f"max_flops must be finite and > 0.0, got {max_flops}."
+            )
+
+    if warmup_budget_ratio is not None:
+        if isinstance(warmup_budget_ratio, bool):
+            raise ValueError(
+                f"warmup_budget_ratio must be a float in (0, 1), got {warmup_budget_ratio!r}."
+            )
+        ratio_val = float(warmup_budget_ratio)
+        if not math.isfinite(ratio_val) or not 0.0 < ratio_val < 1.0:
+            raise ValueError(
+                f"warmup_budget_ratio must be finite and in (0, 1), got {warmup_budget_ratio}."
+            )
+
+    if warmup_epochs is not None and warmup_budget_ratio is not None:
+        raise ValueError(
+            "Mutually exclusive warmup settings: configure either "
+            "'warmup_epochs' OR 'warmup_budget_ratio', not both."
+        )
+
+    eff_flops_per_step = 0.0
+    if flops_per_step is not None:
+        if isinstance(flops_per_step, bool):
+            raise ValueError(
+                f"flops_per_step must be a non-negative number, got {flops_per_step!r}."
+            )
+        eff_flops_per_step = float(flops_per_step)
+        if not math.isfinite(eff_flops_per_step) or eff_flops_per_step < 0.0:
+            raise ValueError(
+                f"flops_per_step must be finite and >= 0.0, got {flops_per_step}."
+            )
+
+    if max_flops is not None and eff_flops_per_step <= 0.0:
+        raise ValueError(
+            "max_flops requires flops_per_step > 0.0 so cumulative FLOPs advance per step."
+        )
+
+    if sync_cuda_timing is not None and not isinstance(sync_cuda_timing, bool):
+        raise ValueError(
+            f"sync_cuda_timing must be a boolean, got {sync_cuda_timing!r}."
+        )
 
 
 def validate_dynamic_and_safeguard_config(run_config: Dict[str, Any]) -> None:
@@ -557,6 +858,40 @@ def validate_dynamic_and_safeguard_config(run_config: Dict[str, Any]) -> None:
             f"Expected one of {SAFEGUARD_RESTORE_CHOICES}."
         )
 
+    validate_budget_config(run_config)
+
+
+def append_budget_cli_args(
+    cmd: List[str],
+    run_config: Dict[str, Any],
+) -> None:
+    """Append configured compute-budget CLI flags to a subprocess command list.
+
+    Only emits flags explicitly present (and enabled/non-zero where applicable)
+    in ``run_config`` so legacy sweep configs produce identical commands.
+
+    Parameters
+    ----------
+    cmd : List[str]
+        Mutable CLI command token list to extend in-place.
+    run_config : Dict[str, Any]
+        Single-run configuration dictionary from a parametric study runner.
+    """
+    for key, flag in (
+        ("wall_clock_hours", "--wall-clock-hours"),
+        ("max_flops", "--max-flops"),
+        ("warmup_budget_ratio", "--warmup-budget-ratio"),
+    ):
+        if run_config.get(key) is not None:
+            cmd.extend([flag, str(run_config[key])])
+
+    flops_per_step = run_config.get("flops_per_step")
+    if flops_per_step is not None and float(flops_per_step) > 0.0:
+        cmd.extend(["--flops-per-step", str(flops_per_step)])
+
+    if run_config.get("sync_cuda_timing", False):
+        cmd.append("--sync-cuda-timing")
+
 
 def append_dynamic_and_safeguard_cli_args(
     cmd: List[str],
@@ -590,6 +925,8 @@ def append_dynamic_and_safeguard_cli_args(
 
     if run_config.get("stop_below_min_lr", False):
         cmd.append("--stop-below-min-lr")
+
+    append_budget_cli_args(cmd, run_config)
 
     safeguard_mode = run_config.get("safeguard_mode")
     if safeguard_mode is not None and safeguard_mode != "none":

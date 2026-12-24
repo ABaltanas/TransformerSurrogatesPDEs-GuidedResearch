@@ -42,7 +42,7 @@ sequenceDiagram
             Optimizer-->>Engine: grad_norm
 
             Engine->>Optimizer: record_step_budget(train_seconds, flops)
-            Note over Optimizer: Update step-granular Budget & budget KillSwitches
+            Note over Engine,Optimizer: Accumulate elapsed_train_seconds & cumulative_flops; update Budget & budget KillSwitches
 
             Engine->>Logger: update_batch(batch_idx, loss_val, lr)
         end
@@ -59,11 +59,12 @@ sequenceDiagram
         Note over Optimizer: Step SequentialLRScheduler & KillSwitch.check_epoch()
 
         alt KillSwitch raises StopIteration (Early Stop / Convergence / MinLR / WallClock / FLOPs)
-            Engine->>Checkpointer: save(epoch, model, val_metrics, is_best)
+            Engine->>Logger: end_epoch(..., elapsed_train_seconds, cumulative_flops)
+            Engine->>Checkpointer: save(epoch, model, val_metrics, is_best, elapsed_train_seconds, cumulative_flops, ...)
             Note over Engine: Log early stop & break loop
         else Continue Training
-            Engine->>Logger: end_epoch(epoch, epochs, train_metrics, val_metrics, lr)
-            Engine->>Checkpointer: save(epoch, model, val_metrics, is_best)
+            Engine->>Logger: end_epoch(..., elapsed_train_seconds, cumulative_flops)
+            Engine->>Checkpointer: save(epoch, model, val_metrics, is_best, elapsed_train_seconds, cumulative_flops, ...)
         end
     end
 

@@ -103,7 +103,13 @@ classDiagram
         +CheckpointHandler checkpointer
         +TelemetryLogger logger
         +Optional~RollbackWeightSafeguard~ safeguard
+        +bool sync_cuda_timing
+        +float flops_per_step
+        +float elapsed_train_seconds
+        +float cumulative_flops
         +train(epochs: int, device: torch.device) Dict~str, Any~
+        +get_compute_telemetry() Dict~str, float~
+        +load_compute_telemetry(checkpoint: Dict~str, Any~) void
     }
 
     class SurfVolBatch {
@@ -171,7 +177,7 @@ classDiagram
         <<Interface>>
         +start_epoch(epoch, total_epochs, total_batches) void
         +update_batch(batch_idx, loss_val, lr) void
-        +end_epoch(epoch, total_epochs, train_metrics, val_metrics, lr) void
+        +end_epoch(epoch, total_epochs, train_metrics, val_metrics, lr, elapsed_train_seconds=0.0, cumulative_flops=0.0) void
         +close() void
     }
 

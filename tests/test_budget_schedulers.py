@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 import tempfile
@@ -24,8 +25,10 @@ from src.training.interfaces import (
     BatchLoader,
     LossEngine,
     ModelWrapper,
+    SafeguardPolicy,
     TelemetryLogger,
 )
+from src.training.loggers import CompositeTelemetryLogger, JsonMetricsLogger
 from src.training.optimizers import (
     CompositeKillSwitch,
     FLOPsKillSwitch,
@@ -36,6 +39,7 @@ from src.training.optimizers import (
     OptimizerFactory,
     WallClockKillSwitch,
 )
+from src.training.safeguards import RollbackWeightSafeguard
 from src.training.schedulers import (
     ConstantLRPolicy,
     CosineAnnealingPolicy,
@@ -591,4 +595,310 @@ def test_step_to_epoch_stage_handoff_no_off_by_one() -> None:
         ctrl_mid.epoch_step(0.5)
     # Ep 2 had 2 batches in Stage 1 (counts as epoch 1 of 2), ep 3 counts as epoch 2 of 2
     assert sched_mid.active_stage_idx == 2
+
+
+def test_parallel_compute_telemetry_wall_clock_jsonl_and_checkpoints() -> None:
+    """A WallClockKillSwitch run with flops_per_step persists both counters to JSONL and checkpoints."""
+    torch.manual_seed(0)
+    samples = [{"x": torch.randn(4), "y": torch.randn(2)} for _ in range(4)]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        run_dir = Path(tmpdir) / "wc_parallel"
+        metrics_path = run_dir / "training_metrics.jsonl"
+        wrapper = _DummyWrapper()
+        loader = _DummyLoader(train_samples=samples, val_samples=samples, batch_size=2)
+        # 2 batches per epoch -> 250.0 FLOPs/epoch; force stop after epoch 1
+        wc_ks = WallClockKillSwitch(max_train_seconds=1e-9)
+        ctrl = OptimizerFactory.create_adamw(
+            model_parameters=wrapper.get_torch_module().parameters(),
+            lr=1e-3,
+            scheduler_type="constant",
+            kill_switch=wc_ks,
+        )
+        checkpointer = TorchCheckpointHandler(checkpoint_dir=run_dir)
+        engine = TrainingEngine(
+            model_wrapper=wrapper,
+            batch_loader=loader,
+            loss_engine=_DummyLoss(),
+            optimizer=ctrl,
+            checkpointer=checkpointer,
+            logger=JsonMetricsLogger(log_file=metrics_path),
+            flops_per_step=125.0,
+        )
+        summary = engine.train(epochs=5, device=torch.device("cpu"))
+
+        assert summary.get("early_stopped") is True
+        assert summary["stopped_epoch"] == 1
+        assert summary["elapsed_train_seconds"] > 0.0
+        assert summary["cumulative_flops"] == pytest.approx(250.0)
+        assert summary["elapsed_train_seconds"] == pytest.approx(wc_ks.elapsed_seconds())
+
+        records = [
+            json.loads(line)
+            for line in metrics_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(records) == 1
+        assert records[0]["elapsed_train_seconds"] == pytest.approx(
+            summary["elapsed_train_seconds"]
+        )
+        assert records[0]["cumulative_flops"] == pytest.approx(250.0)
+
+        for ckpt_name in ("latest.pt", "best_model.pt"):
+            ckpt = torch.load(run_dir / ckpt_name, map_location="cpu", weights_only=False)
+            assert ckpt["elapsed_train_seconds"] == pytest.approx(
+                summary["elapsed_train_seconds"]
+            )
+            assert ckpt["cumulative_flops"] == pytest.approx(250.0)
+
+
+def test_parallel_compute_telemetry_resume_continuity_and_legacy_fallback() -> None:
+    """Resuming restores persisted counters and continues accumulating monotonically."""
+    torch.manual_seed(0)
+    samples = [{"x": torch.randn(4), "y": torch.randn(2)} for _ in range(4)]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        run_dir = Path(tmpdir) / "resume_run"
+        metrics_path = run_dir / "training_metrics.jsonl"
+        loader = _DummyLoader(train_samples=samples, val_samples=samples, batch_size=2)
+
+        # Phase 1: epochs 1..2 (2 batches/epoch -> 4 steps -> 200.0 FLOPs)
+        wrapper_1 = _DummyWrapper()
+        ctrl_1 = OptimizerFactory.create_adamw(
+            model_parameters=wrapper_1.get_torch_module().parameters(),
+            lr=1e-3,
+            scheduler_type="cosine",
+            epochs=4,
+        )
+        ckpt_handler_1 = TorchCheckpointHandler(checkpoint_dir=run_dir)
+        engine_1 = TrainingEngine(
+            model_wrapper=wrapper_1,
+            batch_loader=loader,
+            loss_engine=_DummyLoss(),
+            optimizer=ctrl_1,
+            checkpointer=ckpt_handler_1,
+            logger=JsonMetricsLogger(log_file=metrics_path),
+            flops_per_step=50.0,
+        )
+        summary_1 = engine_1.train(epochs=2, device=torch.device("cpu"))
+        assert summary_1["cumulative_flops"] == pytest.approx(200.0)
+        assert summary_1["elapsed_train_seconds"] > 0.0
+
+        # Phase 2: resume epochs 3..4 from latest.pt
+        wrapper_2 = _DummyWrapper()
+        ckpt_handler_2 = TorchCheckpointHandler(checkpoint_dir=run_dir)
+        latest_path = ckpt_handler_2.get_latest_checkpoint_path()
+        assert latest_path is not None
+        loaded = ckpt_handler_2.load_checkpoint(latest_path, wrapper_2.get_torch_module())
+        ctrl_2 = OptimizerFactory.create_adamw(
+            model_parameters=wrapper_2.get_torch_module().parameters(),
+            lr=1e-3,
+            scheduler_type="cosine",
+            epochs=4,
+        )
+        ctrl_2.load_state(loaded, step_scheduler_to_epoch=2)
+        engine_2 = TrainingEngine(
+            model_wrapper=wrapper_2,
+            batch_loader=loader,
+            loss_engine=_DummyLoss(),
+            optimizer=ctrl_2,
+            checkpointer=ckpt_handler_2,
+            logger=JsonMetricsLogger(log_file=metrics_path),
+            flops_per_step=50.0,
+        )
+        # Legacy checkpoint without telemetry keys leaves counters at 0.0
+        engine_2.load_compute_telemetry({})
+        assert engine_2.get_compute_telemetry() == {
+            "elapsed_train_seconds": 0.0,
+            "cumulative_flops": 0.0,
+        }
+        # Negative values are rejected
+        with pytest.raises(ValueError, match="elapsed_train_seconds"):
+            engine_2.load_compute_telemetry({"elapsed_train_seconds": -1.0})
+        with pytest.raises(ValueError, match="cumulative_flops"):
+            engine_2.load_compute_telemetry({"cumulative_flops": -5.0})
+
+        engine_2.load_compute_telemetry(loaded)
+        assert engine_2.elapsed_train_seconds == pytest.approx(
+            summary_1["elapsed_train_seconds"]
+        )
+        assert engine_2.cumulative_flops == pytest.approx(200.0)
+
+        summary_2 = engine_2.train(
+            epochs=4,
+            device=torch.device("cpu"),
+            start_epoch=3,
+            best_val_loss=ckpt_handler_2.get_best_val_loss(),
+        )
+        assert summary_2["elapsed_train_seconds"] > summary_1["elapsed_train_seconds"]
+        assert summary_2["cumulative_flops"] == pytest.approx(400.0)
+
+        records = [
+            json.loads(line)
+            for line in metrics_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert [r["epoch"] for r in records] == [1, 2, 3, 4]
+        assert [r["cumulative_flops"] for r in records] == [
+            pytest.approx(100.0),
+            pytest.approx(200.0),
+            pytest.approx(300.0),
+            pytest.approx(400.0),
+        ]
+        times = [r["elapsed_train_seconds"] for r in records]
+        assert all(times[i] < times[i + 1] for i in range(len(times) - 1))
+
+
+def test_telemetry_logger_backward_compatibility_and_composite_forwarding() -> None:
+    """Legacy 5-arg loggers work standalone and inside CompositeTelemetryLogger alongside JsonMetricsLogger."""
+    torch.manual_seed(0)
+    samples = [{"x": torch.randn(4), "y": torch.randn(2)} for _ in range(4)]
+
+    class _LegacyFiveArgLogger(TelemetryLogger):
+        def __init__(self) -> None:
+            self.epochs: List[int] = []
+
+        def start_epoch(self, epoch: int, total_epochs: int, total_batches: int) -> None:
+            del epoch, total_epochs, total_batches
+
+        def update_batch(self, batch_idx: int, loss_val: float, lr: float) -> None:
+            del batch_idx, loss_val, lr
+
+        def end_epoch(
+            self,
+            epoch: int,
+            total_epochs: int,
+            train_metrics: Dict[str, float],
+            val_metrics: Dict[str, float],
+            lr: float,
+        ) -> None:
+            del total_epochs, train_metrics, val_metrics, lr
+            self.epochs.append(epoch)
+
+        def close(self) -> None:
+            pass
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        run_dir = Path(tmpdir) / "compat"
+        metrics_path = run_dir / "training_metrics.jsonl"
+        loader = _DummyLoader(train_samples=samples, val_samples=samples, batch_size=2)
+
+        # Direct legacy logger
+        legacy_direct = _LegacyFiveArgLogger()
+        wrapper_direct = _DummyWrapper()
+        engine_direct = TrainingEngine(
+            model_wrapper=wrapper_direct,
+            batch_loader=loader,
+            loss_engine=_DummyLoss(),
+            optimizer=OptimizerFactory.create_adamw(
+                wrapper_direct.get_torch_module().parameters(),
+                lr=1e-3,
+                epochs=2,
+            ),
+            checkpointer=TorchCheckpointHandler(checkpoint_dir=run_dir / "direct"),
+            logger=legacy_direct,
+            flops_per_step=10.0,
+        )
+        engine_direct.train(epochs=2, device=torch.device("cpu"))
+        assert legacy_direct.epochs == [1, 2]
+
+        # Composite wrapping both legacy 5-arg logger and JsonMetricsLogger
+        legacy_child = _LegacyFiveArgLogger()
+        json_child = JsonMetricsLogger(log_file=metrics_path)
+        wrapper_comp = _DummyWrapper()
+        engine_comp = TrainingEngine(
+            model_wrapper=wrapper_comp,
+            batch_loader=loader,
+            loss_engine=_DummyLoss(),
+            optimizer=OptimizerFactory.create_adamw(
+                wrapper_comp.get_torch_module().parameters(),
+                lr=1e-3,
+                epochs=2,
+            ),
+            checkpointer=TorchCheckpointHandler(checkpoint_dir=run_dir / "comp"),
+            logger=CompositeTelemetryLogger([legacy_child, json_child]),
+            flops_per_step=25.0,
+        )
+        engine_comp.train(epochs=2, device=torch.device("cpu"))
+        assert legacy_child.epochs == [1, 2]
+        records = [
+            json.loads(line)
+            for line in metrics_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(records) == 2
+        assert records[-1]["cumulative_flops"] == pytest.approx(100.0)
+        assert records[-1]["elapsed_train_seconds"] > 0.0
+
+
+def test_compute_telemetry_monotonic_across_safeguard_rollback() -> None:
+    """Compute telemetry counters stay monotonically non-decreasing across rollbacks."""
+    torch.manual_seed(0)
+    samples = [{"x": torch.randn(4), "y": torch.randn(2)} for _ in range(4)]
+
+    class _OnceOnEpoch2Policy(SafeguardPolicy):
+        def __init__(self) -> None:
+            self.triggered = False
+
+        def check_epoch(
+            self,
+            val_loss: float | None,
+            train_loss: float | None,
+            best_val_loss: float,
+            epoch: int,
+        ) -> str | None:
+            del val_loss, train_loss, best_val_loss
+            if epoch == 2 and not self.triggered:
+                self.triggered = True
+                return "Synthetic spike on epoch 2"
+            return None
+
+        def reset_after_rollback(self) -> None:
+            pass
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        run_dir = Path(tmpdir) / "rollback_telemetry"
+        metrics_path = run_dir / "training_metrics.jsonl"
+        wrapper = _DummyWrapper()
+        loader = _DummyLoader(train_samples=samples, val_samples=samples, batch_size=2)
+        safeguard = RollbackWeightSafeguard(
+            policy=_OnceOnEpoch2Policy(),
+            lr_decay_factor=0.5,
+            max_rollbacks=3,
+            min_lr=1e-6,
+            restore_source="best",
+        )
+        engine = TrainingEngine(
+            model_wrapper=wrapper,
+            batch_loader=loader,
+            loss_engine=_DummyLoss(),
+            optimizer=OptimizerFactory.create_adamw(
+                wrapper.get_torch_module().parameters(),
+                lr=1e-3,
+                scheduler_type="constant",
+                epochs=3,
+            ),
+            checkpointer=TorchCheckpointHandler(checkpoint_dir=run_dir),
+            logger=JsonMetricsLogger(log_file=metrics_path),
+            safeguard=safeguard,
+            flops_per_step=30.0,
+        )
+        summary = engine.train(epochs=3, device=torch.device("cpu"))
+        assert summary["rollback_count"] == 1
+        assert summary["cumulative_flops"] == pytest.approx(180.0)
+
+        records = [
+            json.loads(line)
+            for line in metrics_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(records) == 3
+        flops_series = [r["cumulative_flops"] for r in records]
+        time_series = [r["elapsed_train_seconds"] for r in records]
+        assert flops_series == [
+            pytest.approx(60.0),
+            pytest.approx(120.0),
+            pytest.approx(180.0),
+        ]
+        assert time_series[0] < time_series[1] < time_series[2]
 

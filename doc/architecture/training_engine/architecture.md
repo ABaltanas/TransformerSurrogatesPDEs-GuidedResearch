@@ -68,8 +68,8 @@ Persists training progress to disk so long runs can be resumed after an interrup
 Observes the training loop without affecting it: it reports progress live and keeps a persistent record of every epoch.
 - **Responsibilities:**
   - React to batch-level events by showing live progress, throughput, loss, and learning rate.
-  - React to epoch-level events by recording the averaged train and validation metrics, either on the console or in a file.
-  - Broadcast every event to several loggers at once when combined, and release any open resources when training ends.
+  - React to epoch-level events by recording the averaged train and validation metrics, learning rate, and parallel pure-training compute telemetry (`elapsed_train_seconds` and `cumulative_flops`), either on the console or in `training_metrics.jsonl`.
+  - Broadcast every event to several loggers at once when combined (with signature-safe forwarding for custom loggers), and release any open resources when training ends.
 
 ---
 
@@ -151,7 +151,7 @@ Defined in [`contracts.py`](../../../src/training/contracts.py), it is the typed
 
 1. **Fail-Fast Typed Contracts:** `TrainingEngine.__init__` validates `issubclass(batch_loader.BATCH_TYPE, model_wrapper.EXPECTED_BATCH_TYPE)` at startup, preventing silent shape/key mismatches between datasets and neural operators.
 2. **Dataset-Agnostic Model Wrappers:** `SMARTModelWrapper` and `UPDEtModelWrapper` consume `SurfVolBatch` and return native `{"surf_pred", "vol_pred"}` tensors; inverse mesh reconstruction (`(B, 101, 31, 2)`) is owned by `BatchLoader.reconstruct_predictions(...)`.
-3. **Atomic Checkpointing & Resumability:** `TorchCheckpointHandler` persists weights, optimizer/scheduler states, and `KillSwitch` state atomically (`.pt.tmp` $\rightarrow$ rename) so long cluster runs survive preemption cleanly.
+3. **Atomic Checkpointing & Resumability:** `TorchCheckpointHandler` persists weights, optimizer/scheduler states, `KillSwitch` state, and pure-training compute counters (`elapsed_train_seconds`, `cumulative_flops`) atomically (`.pt.tmp` $\rightarrow$ rename) so long cluster runs survive preemption cleanly.
 
 ---
 
