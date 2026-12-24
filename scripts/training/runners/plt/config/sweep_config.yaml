@@ -1,0 +1,63 @@
+# Standard parametric study configuration for PLT temporal surrogate.
+#
+# Usage:
+#   python scripts/training/runners/plt/run_parametric_study_temporal.py \
+#       --config scripts/training/runners/plt/config/sweep_config.yaml --dry_run
+#
+# Tip: Any other *.yaml / *.yml file created inside scripts/training/runners/*/config/ is
+# automatically ignored by .gitignore for ad-hoc tower/cluster experiments.
+
+experiment_name: PLT_Baseline_Exp
+
+# Explicit list of per-run hyperparameter overrides (set to null for a single run).
+custom_combinations:
+  - {train_query_points: null}
+  - {train_query_points: 512}
+
+# Fixed hyperparameters shared by all runs in this sweep.
+static_parameters:
+  # Problem formulation channels
+  spatial_dim: 2
+  source_channels: 1
+  out_channels: 2
+  cond_dim: 1
+
+  # PLT architecture (calibrated for Geo-FNO Plasticity on unit [0, 1]^2 grid)
+  hidden_channels: 128
+  source_layers: 4
+  layers: 4
+  heads: 8
+  qk_channels: 64
+  radius: 0.075
+  decoder_radius: null
+  max_neighbors: 48
+  global_tokens: 16
+  global_every: 1
+  mlp_ratio: 1.0
+  dropout: 0.0
+  attention_backend: auto
+  source_execution: full
+  coord_normalization: unit_grid
+  condition_embedding_dim: 192
+  condition_fourier_frequencies: 32
+  condition_max_frequency: 32.0
+
+  # Optimization
+  epochs: 300
+  batch_size: 16
+  optimizer: adamw
+  lr: 1.0e-3
+  min_lr: 1.0e-6
+  weight_decay: 1.0e-5
+  scheduler: warmup_cosine
+
+  # Convergence-rate early stopping (mutually exclusive with early_stopping_patience)
+  early_stopping_patience: null
+  early_stopping_min_delta: 1.0e-4
+  convergence_window: 12
+  convergence_min_rate: 0.002
+  convergence_patience: 3
+  stopping_min_epochs: 35
+
+  max_grad_norm: 1.0
+  seed: 42

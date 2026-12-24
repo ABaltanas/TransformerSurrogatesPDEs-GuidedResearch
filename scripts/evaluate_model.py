@@ -42,8 +42,12 @@ from src.evaluation import (
     PlasticityMetricsCalculator,
     StatisticalDenormalizer,
 )
-from src.training.batch_loaders import DieDatasetSurfVolBatchLoader
-from src.training.interfaces import ModelWrapper
+from src.training.batch_loaders import (
+    DieDatasetPointSetBatchLoader,
+    DieDatasetSurfVolBatchLoader,
+)
+from src.training.interfaces import BatchLoader, ModelWrapper
+from src.training.wrappers.plt_wrapper import PLTModelWrapper
 from src.training.wrappers.smart_wrapper import SMARTModelWrapper
 from src.training.wrappers.updet_wrapper import UPDEtModelWrapper
 
@@ -600,8 +604,161 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Enable 2D-to-3D zero-padding inside UPDEtModelWrapper.",
     )
+    # PLT Architecture hyperparameters (used when --model_name is PLT)
+    parser.add_argument(
+        "--plt_hidden_channels",
+        type=int,
+        default=128,
+        help="PLT hidden feature dimension across source and decoder blocks.",
+    )
+    parser.add_argument(
+        "--plt_source_layers",
+        type=int,
+        default=4,
+        help="PLT number of source encoder blocks.",
+    )
+    parser.add_argument(
+        "--plt_layers",
+        type=int,
+        default=4,
+        help="PLT number of query decoder cross-attention blocks.",
+    )
+    parser.add_argument(
+        "--plt_heads",
+        type=int,
+        default=8,
+        help="PLT number of attention heads.",
+    )
+    parser.add_argument(
+        "--plt_qk_channels",
+        type=int,
+        default=64,
+        help="PLT total Q/K projection width across heads.",
+    )
+    parser.add_argument(
+        "--plt_radius",
+        type=float,
+        default=0.075,
+        help="PLT physical neighborhood search radius in normalized coordinates.",
+    )
+    parser.add_argument(
+        "--plt_decoder_radius",
+        type=float,
+        default=None,
+        help="Optional separate PLT decoder/center radius (defaults to --plt_radius).",
+    )
+    parser.add_argument(
+        "--plt_max_neighbors",
+        type=int,
+        default=48,
+        help="PLT neighbor cap per node.",
+    )
+    parser.add_argument(
+        "--plt_global_tokens",
+        type=int,
+        default=16,
+        help="PLT number of pooled global quadrature tokens.",
+    )
+    parser.add_argument(
+        "--plt_global_every",
+        type=int,
+        default=1,
+        help="PLT frequency of global mixer blocks.",
+    )
+    parser.add_argument(
+        "--plt_mlp_ratio",
+        type=float,
+        default=1.0,
+        help="PLT feed-forward hidden dimension multiplier.",
+    )
+    parser.add_argument(
+        "--plt_dropout",
+        type=float,
+        default=0.0,
+        help="PLT dropout probability.",
+    )
+    parser.add_argument(
+        "--plt_attention_backend",
+        type=str,
+        default="auto",
+        choices=["auto", "csr_fused", "csr"],
+        help="PLT CSR attention backend ('auto' selects Triton on SM >= 7.0 else PyTorch CSR).",
+    )
+    parser.add_argument(
+        "--plt_source_execution",
+        type=str,
+        default="full",
+        choices=["full", "active_compact"],
+        help="PLT source execution strategy ('full' or 'active_compact').",
+    )
+    parser.add_argument(
+        "--plt_coord_normalization",
+        type=str,
+        default="unit_grid",
+        choices=["unit_grid", "bbox"],
+        help="PLT material coordinate normalization mode in DieDatasetPointSetBatchLoader.",
+    )
+    parser.add_argument(
+        "--plt_condition_embedding_dim",
+        type=int,
+        default=192,
+        help="PLT zero-AdaNorm Fourier condition embedding width.",
+    )
+    parser.add_argument(
+        "--plt_condition_fourier_frequencies",
+        type=int,
+        default=32,
+        help="PLT number of log-spaced Fourier frequencies for time conditioning.",
+    )
+    parser.add_argument(
+        "--plt_condition_max_frequency",
+        type=float,
+        default=32.0,
+        help="PLT upper Fourier frequency bound for time conditioning.",
+    )
 
     return parser.parse_args()
+
+
+def build_batch_loader(
+    args: argparse.Namespace,
+    test_dataset: Dataset,
+    stats: Dict[str, Any],
+) -> BatchLoader:
+    """Instantiate the BatchLoader matching ``args.model_name``.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed CLI evaluation arguments.
+    test_dataset : Dataset
+        Test partition dataset.
+    stats : Dict[str, Any]
+        Normalization moments loaded from ``statistical_data.json``.
+
+    Returns
+    -------
+    BatchLoader
+        ``DieDatasetPointSetBatchLoader`` for PLT or ``DieDatasetSurfVolBatchLoader``
+        for SMART / uPDEt.
+    """
+    normalized = args.model_name.strip().lower()
+    if normalized == "plt":
+        return DieDatasetPointSetBatchLoader(
+            test_samples=test_dataset,
+            batch_size=args.batch_size,
+            stats=stats,
+            coord_normalization=args.plt_coord_normalization,
+            radius=args.plt_radius,
+            max_neighbors=args.plt_max_neighbors,
+            num_workers=0,
+        )
+    return DieDatasetSurfVolBatchLoader(
+        test_samples=test_dataset,
+        batch_size=args.batch_size,
+        stats=stats,
+        num_workers=0,
+    )
 
 
 def build_model_wrapper(
@@ -620,7 +777,7 @@ def build_model_wrapper(
     Returns
     -------
     ModelWrapper
-        Instantiated ``SMARTModelWrapper`` or ``UPDEtModelWrapper``.
+        Instantiated ``SMARTModelWrapper``, ``UPDEtModelWrapper``, or ``PLTModelWrapper``.
 
     Raises
     ------
@@ -628,6 +785,33 @@ def build_model_wrapper(
         If ``args.model_name`` is not a supported architecture identifier.
     """
     normalized = args.model_name.strip().lower()
+    if normalized == "plt":
+        plt_config: Dict[str, Any] = {
+            "spatial_dim": 2,
+            "source_channels": 1,
+            "out_channels": 2,
+            "cond_dim": parameter_channels,
+            "hidden_channels": args.plt_hidden_channels,
+            "source_layers": args.plt_source_layers,
+            "layers": args.plt_layers,
+            "heads": args.plt_heads,
+            "qk_channels": args.plt_qk_channels,
+            "radius": args.plt_radius,
+            "decoder_radius": args.plt_decoder_radius,
+            "max_neighbors": args.plt_max_neighbors,
+            "global_tokens": args.plt_global_tokens,
+            "global_every": args.plt_global_every,
+            "mlp_ratio": args.plt_mlp_ratio,
+            "dropout": args.plt_dropout,
+            "attention_backend": args.plt_attention_backend,
+            "source_execution": args.plt_source_execution,
+            "condition_embedding_dim": args.plt_condition_embedding_dim,
+            "condition_fourier_frequencies": args.plt_condition_fourier_frequencies,
+            "condition_max_frequency": args.plt_condition_max_frequency,
+            "device": getattr(args, "device", None),
+        }
+        return PLTModelWrapper(config=plt_config)
+
     if normalized in {"updet", "updet-knn", "updet_knn"}:
         strides = None if len(args.updet_dim) == 1 else list(args.updet_strides)
         updet_config: Dict[str, Any] = {
@@ -672,7 +856,7 @@ def build_model_wrapper(
 
     raise ValueError(
         f"Unsupported --model_name '{args.model_name}'. "
-        "Supported architectures: 'SMART', 'uPDEt'."
+        "Supported architectures: 'SMART', 'uPDEt', 'PLT'."
     )
 
 
@@ -740,14 +924,9 @@ def main() -> None:
     with open(stats_path, "r", encoding="utf-8") as f:
         stats = json.load(f)
 
-    # 4. Create Test Partition DataLoader via DieDatasetSurfVolBatchLoader
+    # 4. Create Test Partition DataLoader matching --model_name
     test_dataset = PlasticityPartitionDataset(test_npz_path)
-    batch_loader = DieDatasetSurfVolBatchLoader(
-        test_samples=test_dataset,
-        batch_size=args.batch_size,
-        stats=stats,
-        num_workers=0,
-    )
+    batch_loader = build_batch_loader(args, test_dataset=test_dataset, stats=stats)
     test_loader = batch_loader.get_test_loader()
     print(f"Loaded Test Partition:    {len(test_dataset)} instances ({len(test_loader)} batches)")
 
