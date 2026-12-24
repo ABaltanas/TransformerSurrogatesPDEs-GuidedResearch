@@ -18,7 +18,6 @@ from src.evaluation.interfaces import (
     TrainingHistoryAnalyzer,
 )
 from src.evaluation.training_history import TrainingTelemetryAnalyzer
-from src.training.contracts import SurfVolBatch
 from src.training.interfaces import BatchLoader, ModelWrapper
 
 
@@ -278,7 +277,12 @@ class EvaluationEngine:
         all_u = []
         all_die = []
         for batch in test_loader:
-            if isinstance(batch, SurfVolBatch):
+            if (
+                hasattr(batch, "metadata")
+                and isinstance(batch.metadata, dict)
+                and hasattr(batch, "targets")
+                and isinstance(batch.targets, dict)
+            ):
                 x0_tensor = batch.metadata.get("coords_initial")
                 if x0_tensor is not None:
                     all_x0.append(
@@ -296,7 +300,10 @@ class EvaluationEngine:
                         if isinstance(die_tensor, torch.Tensor)
                         else die_tensor
                     )
-                u_tensor = batch.targets.get("displacements")
+                u_tensor = batch.targets.get(
+                    "raw_displacements",
+                    batch.targets.get("displacements"),
+                )
                 if u_tensor is not None:
                     all_u.append(
                         u_tensor.cpu().numpy()

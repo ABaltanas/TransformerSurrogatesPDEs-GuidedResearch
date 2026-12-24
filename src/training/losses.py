@@ -5,7 +5,6 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 import torch.nn as nn
 
-from src.training.contracts import SurfVolBatch
 from src.training.interfaces import LossEngine
 
 
@@ -138,15 +137,20 @@ class CompositePhysicsLossEngine(LossEngine):
         coords_x0: Optional[torch.Tensor] = None
         die_raw: Optional[torch.Tensor] = None
 
-        if isinstance(batch, SurfVolBatch):
+        if hasattr(batch, "metadata") and isinstance(batch.metadata, dict):
             coords_x0 = batch.metadata.get("coords_initial")
             die_raw = batch.metadata.get("die_boundary_raw")
         elif isinstance(batch, dict):
             coords_x0 = batch.get("coords_initial")
             die_raw = batch.get("die_boundary_raw")
 
-        # Check if coordinates and die contour are present for penetration calculation
-        if coords_x0 is not None and die_raw is not None:
+        # Check if full 4D mesh coordinates and die contour are present for penetration
+        if (
+            coords_x0 is not None
+            and die_raw is not None
+            and "displacements" in predictions
+            and predictions["displacements"].ndim == 4
+        ):
             pred_u = predictions["displacements"]  # (B, 101, 31, 2)
 
             # Top surface deformed coordinates (y = -1)

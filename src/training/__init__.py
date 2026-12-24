@@ -19,6 +19,7 @@ from src.training import (
     wrappers,
 )
 from src.training.batch_loaders import (
+    DieDatasetPointSetBatchLoader,
     DieDatasetSurfVolBatchLoader,
     StandardBatchLoader,
     SurfVolBatchLoader,
@@ -31,7 +32,7 @@ from src.training.budgets import (
     WallClockBudget,
 )
 from src.training.checkpoints import TorchCheckpointHandler
-from src.training.contracts import SurfVolBatch
+from src.training.contracts import PointSetBatch, SurfVolBatch
 from src.training.engine import TrainingEngine
 from src.training.interfaces import (
     BatchLoader,
@@ -90,6 +91,7 @@ from src.training.schedulers import (
     SequentialLRScheduler,
     StaticLRPolicy,
 )
+from src.training.wrappers.plt_wrapper import PLTModelWrapper
 from src.training.wrappers.smart_wrapper import SMARTModelWrapper
 from src.training.wrappers.updet_wrapper import UPDEtModelWrapper
 
@@ -107,6 +109,7 @@ __all__ = [
     "schedulers",
     "wrappers",
     # Batch Contracts
+    "PointSetBatch",
     "SurfVolBatch",
     # Interfaces
     "BatchLoader",
@@ -123,8 +126,10 @@ __all__ = [
     # Concrete & Abstract Loaders
     "SurfVolBatchLoader",
     "DieDatasetSurfVolBatchLoader",
+    "DieDatasetPointSetBatchLoader",
     "StandardBatchLoader",
     # Concrete Wrappers
+    "PLTModelWrapper",
     "SMARTModelWrapper",
     "UPDEtModelWrapper",
     # Concrete Losses
