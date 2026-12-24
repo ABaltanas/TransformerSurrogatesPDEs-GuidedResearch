@@ -113,7 +113,10 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-> **Note for `uPDEt-KNN`:** The `PointCloudModel` unpooling step relies on `torch_cluster` (install the wheel matching your PyTorch and CUDA version). FlashAttention is completely optional — `UPDEtModelWrapper` defaults to `--attention_backend auto` and cleanly falls back to PyTorch's native SDPA whenever FlashAttention or an Ampere+ GPU is not available.
+> **Architecture-specific dependencies:**
+> - **`SMART`:** Works directly with `requirements.txt` and the initialized `external/smart` submodule. It does **not** require `balltree`, `torch_cluster`, or `flash-attn`.
+> - **`PLT` (`Point-Set Local Transformer`):** Works directly with `requirements.txt` and the vendored `external/PLT/src` package. It does **not** require `balltree`, `torch_cluster`, or `flash-attn` (and optionally accelerates fused CSR attention via Triton when available on CUDA).
+> - **`uPDEt-KNN`:** `PointCloudModel.prepare_tree` requires the compiled **`balltree`** native C++/CUDA extension (`build_balltree_with_rotations`, installed for your local PyTorch/CUDA build). `torch_cluster` is optional (accelerates k-NN unpooling; a pure-PyTorch fallback is built in), and FlashAttention (`flash-attn`) is optional (`UPDEtModelWrapper` defaults to `--attention_backend auto` and cleanly falls back to PyTorch's native SDPA whenever FlashAttention or an Ampere+ GPU is not available).
 
 ### 3. Verify the setup
 

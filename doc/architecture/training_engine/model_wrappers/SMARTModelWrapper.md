@@ -97,18 +97,18 @@ The constructor reads the following key-value pairs from `config`:
 
 Below is the direct correspondence between each configuration parameter in `smart_config` and the formal parameters defined in the foundational paper [SMART: Scalable Mesh-free Aerodynamic Simulations from Raw Geometries using a Transformer](https://arxiv.org/abs/2601.18707):
 
-| Clave en `smart_config` | Símbolo en el Paper | Nombre en el Paper (Sec. 3 / Tabla 13) | Valor en el Paper (CFD 3D) | Valor en tu Benchmark (Plasticidad 2D) |
+| Key in `smart_config` | Paper Symbol | Paper Name (Sec. 3 / Table 13) | Paper Value (3D CFD) | Benchmark Value (2D Plasticity) |
 | :--- | :---: | :--- | :---: | :---: |
-| `spatial_dim` | Dimensión de $\Omega$ | Spatial domain dimensionality ($x, y, z$) | `3` | `2` $(x, y)$ |
-| `surface_channels` | $N_{c,\text{surf}}$ | Physical surface target quantities | `1` (Presión $p$) | `2` $(u_x, u_y)$ |
-| `volume_channels` | $N_{c,\text{vol}}$ | Physical volume target quantities | `3` (Velocidad $u, v, w$) | `2` $(u_x, u_y)$ |
-| `parameter_channels` | $N_p$ (dim de $\xi$) | Simulation parameters $\xi \in \mathbb{R}^{N_p}$ | `2` (Mach, ángulo $\alpha$) | `1` (Tiempo $t \in [0, 1]$) |
-| `subsampled_geometry_points` | $N'$ | Points in Sampled Geometry $\tilde{G}_{\text{sub}}$ | `4,096` – `16,384` | `101` (todos los puntos del troquel) |
-| `latent_dim` | $d$ | Latent feature dimension $d$ | `128` o `256` | `128` (ampliable a 256) |
+| `spatial_dim` | Dimension of $\Omega$ | Spatial domain dimensionality ($x, y, z$) | `3` | `2` $(x, y)$ |
+| `surface_channels` | $N_{c,\text{surf}}$ | Physical surface target quantities | `1` (Pressure $p$) | `2` $(u_x, u_y)$ |
+| `volume_channels` | $N_{c,\text{vol}}$ | Physical volume target quantities | `3` (Velocity $u, v, w$) | `2` $(u_x, u_y)$ |
+| `parameter_channels` | $N_p$ (dim of $\xi$) | Simulation parameters $\xi \in \mathbb{R}^{N_p}$ | `2` (Mach, angle $\alpha$) | `1` (Time $t \in [0, 1]$) |
+| `subsampled_geometry_points` | $N'$ | Points in Sampled Geometry $\tilde{G}_{\text{sub}}$ | `4,096` – `16,384` | `101` (all die boundary points) |
+| `latent_dim` | $d$ | Latent feature dimension $d$ | `128` or `256` | `128` (scalable to `256`) |
 | `latent_geometry_points` | $K$ | Points of Latent Geometry $K$ | `2,048` – `4,096` | `64` |
-| `num_encoder_decoder_blocks` | $L$ | Number of Encoder/Decoder blocks | `6` u `8` | `6` (ampliable a 8) |
+| `num_encoder_decoder_blocks` | $L$ | Number of Encoder/Decoder blocks | `6` or `8` | `6` (scalable to `8`) |
 | `num_heads` | $h$ | Attention heads in `CrossAttn` | `8` | `8` |
-| `pos_scale_factor` | Escala de $x$ en $\text{MPE}$ | Multiplicative coordinate scale factor | `1000.0` | `1000.0` |
+| `pos_scale_factor` | Scale of $x$ in $\text{MPE}$ | Multiplicative coordinate scale factor | `1000.0` | `1000.0` |
 | `dropout` | $\text{drop}$ | Dropout probability | `0.0` | `0.0` |
 
 ### Initialization Workflow

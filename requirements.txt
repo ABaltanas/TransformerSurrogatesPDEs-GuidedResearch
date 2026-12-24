@@ -1,11 +1,11 @@
 # ==============================================================================
 # Guided Research: Neural Operators & Transformer Surrogates for Plasticity
-# Dependencies for scripts/training/runners/smart/train_smart_final_step.py and the core pipeline
+# Core pipeline, SMART, PLT, DatasetEngine, EvaluationEngine, and testing dependencies
 # ==============================================================================
 
 # Core Training Dependencies (Required by scripts/training/runners/smart/train_smart_final_step.py)
 numpy>=1.24.0
-torch>=2.0.0
+torch>=2.1.0
 einops>=0.7.0
 
 # Scientific Computing & Data Processing (Required by DatasetEngine & EvaluationEngine)
@@ -20,3 +20,8 @@ pytest>=7.0.0
 # Optional Experiment Tracking & Configuration Frameworks
 hydra-core>=1.3.0
 omegaconf>=2.3.0
+
+# Optional / Architecture-Specific Native Extensions (uPDEt-KNN only — NOT required for SMART or PLT)
+# - balltree (required for uPDEt-KNN PointCloudModel.prepare_tree; compiled C++/CUDA extension, not on PyPI)
+# - torch-cluster (optional for uPDEt-KNN k-NN unpooling; falls back to pure PyTorch if absent)
+# - flash-attn (optional for uPDEt-KNN on Ampere+ SM >= 8.0 GPUs; automatically falls back to PyTorch SDPA)
