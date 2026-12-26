@@ -53,6 +53,13 @@ OPTIONAL_BUDGET_KEYS: FrozenSet[str] = frozenset(
     }
 )
 
+OPTIONAL_ACCUMULATION_KEYS: FrozenSet[str] = frozenset(
+    {
+        "gradient_accumulation_steps",
+        "drop_last",
+    }
+)
+
 OPTIONAL_DYNAMIC_AND_SAFEGUARD_KEYS: FrozenSet[str] = (
     frozenset(
         {
@@ -74,7 +81,41 @@ OPTIONAL_DYNAMIC_AND_SAFEGUARD_KEYS: FrozenSet[str] = (
         }
     )
     | OPTIONAL_BUDGET_KEYS
+    | OPTIONAL_ACCUMULATION_KEYS
 )
+
+
+def add_accumulation_args(parser: argparse.ArgumentParser) -> None:
+    """Register gradient accumulation and ``drop_last`` CLI arguments.
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        Target argument parser to extend in-place.
+    """
+    parser.add_argument(
+        "--gradient-accumulation-steps",
+        "--gradient_accumulation_steps",
+        type=int,
+        default=1,
+        dest="gradient_accumulation_steps",
+        help=(
+            "Number of micro-batches accumulated per optimizer update (>= 1). "
+            "Effective batch size equals batch_size * gradient_accumulation_steps "
+            "(default: 1)."
+        ),
+    )
+    parser.add_argument(
+        "--drop-last",
+        "--drop_last",
+        action="store_true",
+        default=False,
+        dest="drop_last",
+        help=(
+            "Drop incomplete trailing micro-batch and incomplete trailing "
+            "gradient accumulation window each epoch (default: False)."
+        ),
+    )
 
 
 def add_budget_args(parser: argparse.ArgumentParser) -> None:
@@ -297,6 +338,7 @@ def add_dynamic_scheduler_and_safeguard_args(
         help="Checkpoint source restored on rollback: 'best' or 'latest' (default: 'best').",
     )
     add_budget_args(parser)
+    add_accumulation_args(parser)
 
 
 def build_kill_switch_from_args(args: argparse.Namespace) -> Optional[KillSwitch]:
@@ -406,6 +448,26 @@ def build_engine_budget_kwargs(args: argparse.Namespace) -> Dict[str, Any]:
     return {
         "sync_cuda_timing": bool(_get_field(args, "sync_cuda_timing", False)),
         "flops_per_step": float(raw_flops) if raw_flops is not None else 0.0,
+    }
+
+
+def build_engine_accumulation_kwargs(args: argparse.Namespace) -> Dict[str, Any]:
+    """Extract validated gradient accumulation keyword arguments for ``TrainingEngine``.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed CLI arguments from a training runner script.
+
+    Returns
+    -------
+    Dict[str, Any]
+        Dictionary containing ``gradient_accumulation_steps``.
+    """
+    validate_accumulation_config(args)
+    raw_accum = _get_field(args, "gradient_accumulation_steps", 1)
+    return {
+        "gradient_accumulation_steps": int(raw_accum) if raw_accum is not None else 1,
     }
 
 
@@ -669,6 +731,7 @@ def format_dynamic_and_safeguard_audit_lines(source: Any) -> List[str]:
         lines.append(f"  stop_below_min_lr:            {stop_below_min_lr}")
 
     lines.extend(format_budget_audit_lines(source))
+    lines.extend(format_accumulation_audit_lines(source))
 
     safeguard_mode = _get_field(source, "safeguard_mode", "none") or "none"
     lines.append(f"  safeguard_mode:               {safeguard_mode}")
@@ -683,6 +746,69 @@ def format_dynamic_and_safeguard_audit_lines(source: Any) -> List[str]:
             ]
         )
     return lines
+
+
+def format_accumulation_audit_lines(source: Any) -> List[str]:
+    """Format gradient accumulation and ``drop_last`` settings for ``parametros.txt``.
+
+    Only emits lines when ``gradient_accumulation_steps > 1`` or ``drop_last``
+    is True so legacy default run audits remain unchanged.
+
+    Parameters
+    ----------
+    source : Any
+        Either an ``argparse.Namespace`` or a run configuration ``dict``.
+
+    Returns
+    -------
+    List[str]
+        Formatted audit lines ready to append to ``parametros.txt``.
+    """
+    lines: List[str] = []
+    raw_accum = _get_field(source, "gradient_accumulation_steps", 1)
+    grad_accum = int(raw_accum) if raw_accum is not None else 1
+    drop_last = bool(_get_field(source, "drop_last", False))
+    if grad_accum > 1 or drop_last:
+        lines.append(f"  gradient_accumulation_steps:  {grad_accum}")
+        batch_size = _get_field(source, "batch_size", None)
+        if batch_size is not None and not isinstance(batch_size, bool):
+            lines.append(f"  effective_batch_size:         {int(batch_size) * grad_accum}")
+        lines.append(f"  drop_last:                    {drop_last}")
+    return lines
+
+
+def validate_accumulation_config(source: Any) -> None:
+    """Validate ``gradient_accumulation_steps`` and ``drop_last`` settings.
+
+    Accepts either a sweep configuration ``dict`` or a parsed
+    ``argparse.Namespace``.
+
+    Parameters
+    ----------
+    source : Any
+        Configuration mapping or CLI argument namespace.
+
+    Raises
+    ------
+    ValueError
+        If ``gradient_accumulation_steps`` is not an integer >= 1 or if
+        ``drop_last`` is not a boolean.
+    """
+    grad_accum = _get_field(source, "gradient_accumulation_steps", None)
+    if grad_accum is not None:
+        if (
+            isinstance(grad_accum, bool)
+            or not isinstance(grad_accum, int)
+            or grad_accum < 1
+        ):
+            raise ValueError(
+                "gradient_accumulation_steps must be an integer >= 1, "
+                f"got {grad_accum!r}."
+            )
+
+    drop_last = _get_field(source, "drop_last", None)
+    if drop_last is not None and not isinstance(drop_last, bool):
+        raise ValueError(f"drop_last must be a boolean, got {drop_last!r}.")
 
 
 def validate_budget_config(source: Any) -> None:
@@ -774,6 +900,8 @@ def validate_budget_config(source: Any) -> None:
         raise ValueError(
             f"sync_cuda_timing must be a boolean, got {sync_cuda_timing!r}."
         )
+
+    validate_accumulation_config(source)
 
 
 def validate_dynamic_and_safeguard_config(run_config: Dict[str, Any]) -> None:
@@ -893,6 +1021,30 @@ def append_budget_cli_args(
         cmd.append("--sync-cuda-timing")
 
 
+def append_accumulation_cli_args(
+    cmd: List[str],
+    run_config: Dict[str, Any],
+) -> None:
+    """Append configured gradient accumulation and ``drop_last`` CLI flags.
+
+    Only emits flags when ``gradient_accumulation_steps > 1`` or ``drop_last``
+    is enabled so legacy sweep configs produce identical commands.
+
+    Parameters
+    ----------
+    cmd : List[str]
+        Mutable CLI command token list to extend in-place.
+    run_config : Dict[str, Any]
+        Single-run configuration dictionary from a parametric study runner.
+    """
+    grad_accum = run_config.get("gradient_accumulation_steps")
+    if grad_accum is not None and int(grad_accum) > 1:
+        cmd.extend(["--gradient-accumulation-steps", str(int(grad_accum))])
+
+    if run_config.get("drop_last", False):
+        cmd.append("--drop-last")
+
+
 def append_dynamic_and_safeguard_cli_args(
     cmd: List[str],
     run_config: Dict[str, Any],
@@ -927,6 +1079,7 @@ def append_dynamic_and_safeguard_cli_args(
         cmd.append("--stop-below-min-lr")
 
     append_budget_cli_args(cmd, run_config)
+    append_accumulation_cli_args(cmd, run_config)
 
     safeguard_mode = run_config.get("safeguard_mode")
     if safeguard_mode is not None and safeguard_mode != "none":

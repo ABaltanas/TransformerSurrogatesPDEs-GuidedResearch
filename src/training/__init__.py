@@ -55,7 +55,10 @@ from src.training.loggers import (
 from src.training.losses import (
     CompositePhysicsLossEngine,
     MSELossEngine,
+    PLTPerSampleRelL2LossEngine,
     RelativeL2LossEngine,
+    SMARTCombinedRelL2LossEngine,
+    UPDEtChannelRelL2LossEngine,
 )
 from src.training.optimizers import (
     CompositeKillSwitch,
@@ -134,6 +137,9 @@ __all__ = [
     "UPDEtModelWrapper",
     # Concrete Losses
     "RelativeL2LossEngine",
+    "SMARTCombinedRelL2LossEngine",
+    "UPDEtChannelRelL2LossEngine",
+    "PLTPerSampleRelL2LossEngine",
     "MSELossEngine",
     "CompositePhysicsLossEngine",
     # Optimizer & Strategies

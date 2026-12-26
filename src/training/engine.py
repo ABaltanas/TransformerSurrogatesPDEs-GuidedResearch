@@ -46,7 +46,9 @@ class TrainingEngine:
     loss_engine : LossEngine
         Objective calculation strategy.
         Built-in options (``src.training.losses``):
-        ``RelativeL2LossEngine``, ``MSELossEngine``, ``CompositePhysicsLossEngine``.
+        ``SMARTCombinedRelL2LossEngine``, ``UPDEtChannelRelL2LossEngine``,
+        ``PLTPerSampleRelL2LossEngine``, ``RelativeL2LossEngine``,
+        ``MSELossEngine``, ``CompositePhysicsLossEngine``.
     optimizer : Optimizer
         Optimizer and learning rate schedule manager.
         Built-in options (``src.training.optimizers``):
@@ -72,14 +74,21 @@ class TrainingEngine:
     flops_per_step : float, default=0.0
         Optional measured or estimated FLOPs per optimizer step forwarded to
         ``optimizer.record_step_budget(...)`` (>= 0.0).
+    gradient_accumulation_steps : int, default=1
+        Number of micro-batches accumulated per optimizer update (>= 1).
+        When ``> 1``, micro-batch losses are scaled by ``1 / window_size``
+        before backpropagation, and ``optimizer`` must implement
+        ``backward()`` and ``step_accumulated()``.
 
     Raises
     ------
     TypeError
         If ``batch_loader.BATCH_TYPE`` is not compatible with
-        ``model_wrapper.EXPECTED_BATCH_TYPE``.
+        ``model_wrapper.EXPECTED_BATCH_TYPE``, or if
+        ``gradient_accumulation_steps > 1`` and ``optimizer`` does not
+        implement ``backward()`` and ``step_accumulated()``.
     ValueError
-        If ``flops_per_step < 0.0``.
+        If ``flops_per_step < 0.0`` or ``gradient_accumulation_steps < 1``.
 
     See Also
     --------
@@ -98,7 +107,28 @@ class TrainingEngine:
         safeguard: Optional[RollbackWeightSafeguard] = None,
         sync_cuda_timing: bool = False,
         flops_per_step: float = 0.0,
+        gradient_accumulation_steps: int = 1,
     ) -> None:
+        if (
+            isinstance(gradient_accumulation_steps, bool)
+            or not isinstance(gradient_accumulation_steps, int)
+            or gradient_accumulation_steps < 1
+        ):
+            raise ValueError(
+                "gradient_accumulation_steps must be an integer >= 1, "
+                f"got {gradient_accumulation_steps!r}"
+            )
+        if gradient_accumulation_steps > 1 and not (
+            hasattr(optimizer, "backward")
+            and callable(optimizer.backward)
+            and hasattr(optimizer, "step_accumulated")
+            and callable(optimizer.step_accumulated)
+        ):
+            raise TypeError(
+                "gradient_accumulation_steps > 1 requires an optimizer implementing "
+                "'backward()' and 'step_accumulated()' (such as OptimizerController), "
+                f"got {type(optimizer).__name__}."
+            )
         flops_per_step_val = float(flops_per_step)
         if not math.isfinite(flops_per_step_val) or flops_per_step_val < 0.0:
             raise ValueError(
@@ -133,6 +163,7 @@ class TrainingEngine:
         self.safeguard: Optional[RollbackWeightSafeguard] = safeguard
         self.sync_cuda_timing: bool = bool(sync_cuda_timing)
         self.flops_per_step: float = flops_per_step_val
+        self.gradient_accumulation_steps: int = int(gradient_accumulation_steps)
         self.elapsed_train_seconds: float = 0.0
         self.cumulative_flops: float = 0.0
 
@@ -256,8 +287,9 @@ class TrainingEngine:
         early_stopped = False
         stopped_epoch: Optional[int] = None
         stop_reason: Optional[str] = None
+        effective_batches = self._resolve_effective_train_batches(len(train_loader))
         for epoch in range(start_epoch, epochs + 1):
-            self.logger.start_epoch(epoch, epochs, len(train_loader))
+            self.logger.start_epoch(epoch, epochs, effective_batches)
 
             # 1-2. Training and validation steps (with optional mid-epoch rollback)
             rollback_reason: Optional[str] = None
@@ -265,6 +297,7 @@ class TrainingEngine:
                 train_metrics = self._train_epoch(epoch, epochs, device, max_grad_norm)
                 val_metrics = self._validate_epoch(device)
             except _MidEpochRollbackSignal as mid_exc:
+                self.optimizer.zero_grad()
                 train_metrics = {"loss_total": float("nan")}
                 val_metrics = {"loss_total": float("nan")}
                 rollback_reason = str(mid_exc)
@@ -458,6 +491,40 @@ class TrainingEngine:
             save_states["safeguard_state_dict"] = self.safeguard.state_dict()
         return save_states
 
+    def _resolve_effective_train_batches(self, total_batches: int) -> int:
+        """Return usable micro-batch count respecting accumulation-window ``drop_last``.
+
+        Parameters
+        ----------
+        total_batches : int
+            Total number of micro-batches yielded by the training DataLoader.
+
+        Returns
+        -------
+        int
+            Usable micro-batch count processed per epoch.
+
+        Raises
+        ------
+        ValueError
+            If ``drop_last`` is enabled and fewer micro-batches exist than
+            ``self.gradient_accumulation_steps``.
+        """
+        k = self.gradient_accumulation_steps
+        if k == 1:
+            return total_batches
+        drop_last = bool(getattr(self.batch_loader, "_drop_last", False))
+        if drop_last:
+            usable = (total_batches // k) * k
+            if total_batches > 0 and usable == 0:
+                raise ValueError(
+                    f"Training loader yields only {total_batches} micro-batches, "
+                    f"which is fewer than gradient_accumulation_steps={k} with "
+                    "drop_last=True."
+                )
+            return usable
+        return total_batches
+
     def _train_epoch(
         self,
         epoch: int,
@@ -473,14 +540,100 @@ class TrainingEngine:
         accumulated_losses: Dict[str, float] = {}
         total_batches = len(dataloader)
         amp_enabled = self.use_amp and device.type == "cuda"
+        sync_cuda = self.sync_cuda_timing and device.type == "cuda"
+
+        if self.gradient_accumulation_steps == 1:
+            for batch_idx, raw_batch in enumerate(dataloader, start=1):
+                # Transfer batch contract to target hardware device
+                batch = self._transfer_batch_to_device(raw_batch, device)
+                targets = (
+                    batch.targets if hasattr(batch, "targets") else batch["targets"]
+                )
+                self.optimizer.zero_grad()
+
+                if sync_cuda:
+                    torch.cuda.synchronize(device)
+                step_start = time.perf_counter()
+
+                # Forward pass + differentiable reconstruction executed with optional AMP
+                with torch.amp.autocast(
+                    device_type="cuda",
+                    dtype=torch.float16,
+                    enabled=amp_enabled,
+                ):
+                    predictions = self.model_wrapper.forward(batch)
+                    predictions = self.batch_loader.reconstruct_predictions(
+                        predictions,
+                        batch,
+                    )
+                    loss, loss_components = self.loss_engine.compute(
+                        predictions,
+                        targets,
+                        batch,
+                    )
+
+                loss_val = float(loss.item()) if torch.is_tensor(loss) else float(loss)
+                if self.safeguard is not None:
+                    pre_step_reason = self.safeguard.check_step(
+                        loss_val=loss_val,
+                        grad_norm=0.0,
+                    )
+                    if pre_step_reason is not None:
+                        raise _MidEpochRollbackSignal(pre_step_reason)
+
+                # Backward pass, gradient clipping, and weight update
+                grad_norm = self.optimizer.step(loss, max_grad_norm=max_grad_norm)
+                if sync_cuda:
+                    torch.cuda.synchronize(device)
+                train_seconds = time.perf_counter() - step_start
+
+                self.elapsed_train_seconds += float(train_seconds)
+                self.cumulative_flops += self.flops_per_step
+
+                if hasattr(self.optimizer, "record_step_budget"):
+                    self.optimizer.record_step_budget(
+                        train_seconds=train_seconds,
+                        flops=self.flops_per_step,
+                    )
+
+                if self.safeguard is not None:
+                    post_step_reason = self.safeguard.check_step(
+                        loss_val=loss_val,
+                        grad_norm=float(grad_norm),
+                    )
+                    if post_step_reason is not None:
+                        raise _MidEpochRollbackSignal(post_step_reason)
+
+                # Accumulate loss metrics for epoch averaging
+                for k, v in loss_components.items():
+                    accumulated_losses[k] = accumulated_losses.get(k, 0.0) + v
+
+                current_lr = self.optimizer.get_learning_rate()
+                self.logger.update_batch(batch_idx, loss_val, current_lr)
+
+            return {k: v / max(1, total_batches) for k, v in accumulated_losses.items()}
+
+        # Gradient accumulation path (gradient_accumulation_steps > 1)
+        accum_steps = self.gradient_accumulation_steps
+        effective_total_batches = self._resolve_effective_train_batches(total_batches)
+        micro_step = 0
+        window_start_idx = 0
+        window_loss_sum = 0.0
+        window_train_seconds = 0.0
+        processed_batches = 0
+
+        self.optimizer.zero_grad()
 
         for batch_idx, raw_batch in enumerate(dataloader, start=1):
-            # Transfer batch contract to target hardware device
+            if batch_idx > effective_total_batches:
+                break
+
+            window_size = min(accum_steps, effective_total_batches - window_start_idx)
+
+            # Transfer batch contract to device outside pure GPU step timing
             batch = self._transfer_batch_to_device(raw_batch, device)
             targets = batch.targets if hasattr(batch, "targets") else batch["targets"]
-            self.optimizer.zero_grad()
 
-            sync_cuda = self.sync_cuda_timing and device.type == "cuda"
             if sync_cuda:
                 torch.cuda.synchronize(device)
             step_start = time.perf_counter()
@@ -511,37 +664,58 @@ class TrainingEngine:
                 if pre_step_reason is not None:
                     raise _MidEpochRollbackSignal(pre_step_reason)
 
-            # Backward pass, gradient clipping, and weight update
-            grad_norm = self.optimizer.step(loss, max_grad_norm=max_grad_norm)
+            scaled_loss = loss / float(window_size)
+            self.optimizer.backward(scaled_loss)
+
+            micro_step += 1
+            processed_batches += 1
+            window_loss_sum += loss_val
+            is_window_end = micro_step >= window_size
+            grad_norm = 0.0
+            avg_window_loss = 0.0
+
+            if is_window_end:
+                avg_window_loss = window_loss_sum / float(window_size)
+                grad_norm = self.optimizer.step_accumulated(
+                    loss_val=avg_window_loss,
+                    max_grad_norm=max_grad_norm,
+                )
+                self.optimizer.zero_grad()
+
             if sync_cuda:
                 torch.cuda.synchronize(device)
-            train_seconds = time.perf_counter() - step_start
+            window_train_seconds += time.perf_counter() - step_start
 
-            self.elapsed_train_seconds += float(train_seconds)
-            self.cumulative_flops += self.flops_per_step
+            if is_window_end:
+                self.elapsed_train_seconds += float(window_train_seconds)
+                self.cumulative_flops += self.flops_per_step
 
-            if hasattr(self.optimizer, "record_step_budget"):
-                self.optimizer.record_step_budget(
-                    train_seconds=train_seconds,
-                    flops=self.flops_per_step,
-                )
+                if hasattr(self.optimizer, "record_step_budget"):
+                    self.optimizer.record_step_budget(
+                        train_seconds=window_train_seconds,
+                        flops=self.flops_per_step,
+                    )
 
-            if self.safeguard is not None:
-                post_step_reason = self.safeguard.check_step(
-                    loss_val=loss_val,
-                    grad_norm=float(grad_norm),
-                )
-                if post_step_reason is not None:
-                    raise _MidEpochRollbackSignal(post_step_reason)
+                if self.safeguard is not None:
+                    post_step_reason = self.safeguard.check_step(
+                        loss_val=avg_window_loss,
+                        grad_norm=float(grad_norm),
+                    )
+                    if post_step_reason is not None:
+                        raise _MidEpochRollbackSignal(post_step_reason)
 
-            # Accumulate loss metrics for epoch averaging
+                micro_step = 0
+                window_start_idx = batch_idx
+                window_loss_sum = 0.0
+                window_train_seconds = 0.0
+
             for k, v in loss_components.items():
                 accumulated_losses[k] = accumulated_losses.get(k, 0.0) + v
 
             current_lr = self.optimizer.get_learning_rate()
             self.logger.update_batch(batch_idx, loss_val, current_lr)
 
-        return {k: v / max(1, total_batches) for k, v in accumulated_losses.items()}
+        return {k: v / max(1, processed_batches) for k, v in accumulated_losses.items()}
 
     def _validate_epoch(
         self,

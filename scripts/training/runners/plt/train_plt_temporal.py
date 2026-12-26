@@ -8,7 +8,7 @@ native PointSetBatch pipeline:
   canonical (B, 101, 31, 2) output reconstruction
 - PLTModelWrapper housing external/PLT/src/pointset_transformer (PLT) with
   cond_dim=1 zero-AdaNorm Fourier time conditioning and SM >= 7.0 Triton gating
-- RelativeL2LossEngine for relative L2 error minimization
+- PLTPerSampleRelL2LossEngine for PLT's native per-sample relative Frobenius L2 loss
 - OptimizerFactory managing AdamW / Lion, LR scheduling, and optional KillSwitch
 - TorchCheckpointHandler for atomic disk persistence, resume, and fine-tuning
 - CliProgressMonitor and JsonMetricsLogger for real-time progress and telemetry
@@ -36,6 +36,7 @@ from scripts.training.runners.cli_helpers import (
     SCHEDULER_CHOICES,
     add_dynamic_scheduler_and_safeguard_args,
     build_dynamic_trigger_from_args,
+    build_engine_accumulation_kwargs,
     build_engine_budget_kwargs,
     build_kill_switch_from_args,
     build_optimizer_budget_kwargs,
@@ -52,7 +53,7 @@ from src.training import (
     JsonMetricsLogger,
     OptimizerFactory,
     PLTModelWrapper,
-    RelativeL2LossEngine,
+    PLTPerSampleRelL2LossEngine,
     TorchCheckpointHandler,
     TrainingEngine,
 )
@@ -336,6 +337,7 @@ def write_parametros_txt(
         f"  min_lr:                       {args.min_lr}",
         f"  weight_decay:                 {args.weight_decay}",
         f"  scheduler:                    {args.scheduler}",
+        "  loss_engine:                  PLTPerSampleRelL2LossEngine",
         *format_dynamic_and_safeguard_audit_lines(args),
         f"  early_stopping_patience:      {args.early_stopping_patience}",
         f"  early_stopping_min_delta:     {getattr(args, 'early_stopping_min_delta', 1e-4)}",
@@ -450,6 +452,13 @@ def main() -> None:
     print(f"Models Save Directory:  {args.models_dir}")
     print(f"Conditioning Params:    cond_dim={args.cond_dim} (time t in [0, 1])")
     print(f"Epochs:                 {args.epochs} (Batch Size: {args.batch_size})")
+    if args.gradient_accumulation_steps > 1 or args.drop_last:
+        eff_bs = args.batch_size * args.gradient_accumulation_steps
+        print(
+            f"Effective Batch Size:   {eff_bs} "
+            f"(grad_accum={args.gradient_accumulation_steps}, "
+            f"drop_last={args.drop_last})"
+        )
     print(
         f"Attention Backend:      {args.attention_backend} "
         f"| Train Query Points: {args.train_query_points} (Engine AMP: False)"
@@ -478,6 +487,7 @@ def main() -> None:
         train_query_points=args.train_query_points,
         query_seed=args.seed,
         num_workers=0,
+        drop_last=args.drop_last,
     )
 
     print(
@@ -525,7 +535,7 @@ def main() -> None:
     )
 
     # 5. Build Training Components & Handle Fine-Tuning / Resume
-    loss_engine = RelativeL2LossEngine()
+    loss_engine = PLTPerSampleRelL2LossEngine()
     scheduler_type = None if args.scheduler == "none" else args.scheduler
     kill_switch = build_kill_switch_from_args(args)
     dynamic_trigger = build_dynamic_trigger_from_args(args)
@@ -639,6 +649,7 @@ def main() -> None:
         use_amp=False,
         safeguard=safeguard,
         **build_engine_budget_kwargs(args),
+        **build_engine_accumulation_kwargs(args),
     )
     restore_compute_telemetry(engine, resumed_payload)
 

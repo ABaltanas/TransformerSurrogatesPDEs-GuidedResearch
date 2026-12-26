@@ -22,9 +22,9 @@ from src.training import (
     CliProgressMonitor,
     DieDatasetSurfVolBatchLoader,
     OptimizerFactory,
-    RelativeL2LossEngine,
     TorchCheckpointHandler,
     TrainingEngine,
+    UPDEtChannelRelL2LossEngine,
     UPDEtModelWrapper,
 )
 
@@ -96,7 +96,7 @@ def main() -> None:
     torch_module = model_wrapper.get_torch_module()
 
     # 4. Instantiate loss, optimizer, checkpointer, and logger
-    loss_engine = RelativeL2LossEngine()
+    loss_engine = UPDEtChannelRelL2LossEngine()
     optimizer = OptimizerFactory.create(
         optimizer_type="adamw",
         model_parameters=torch_module.parameters(),

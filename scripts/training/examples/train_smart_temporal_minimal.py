@@ -25,7 +25,7 @@ from src.training import (
     CliProgressMonitor,            # Terminal progress bar and epoch metrics
     DieDatasetSurfVolBatchLoader,  # Owns DataLoaders and builds SurfVolBatch contracts
     OptimizerFactory,              # Builds AdamW/Lion + LR scheduler + kill switch
-    RelativeL2LossEngine,          # Computes relative L2 error between prediction and target
+    SMARTCombinedRelL2LossEngine,  # SMART's native channel-wise surf+vol relative L2 loss
     SMARTModelWrapper,             # Wraps SMART, runs forward pass, and reconstructs 101x31 mesh
     TorchCheckpointHandler,        # Saves best_model.pt and latest.pt to disk
     TrainingEngine,                # Orchestrates the epoch and batch training loop
@@ -92,7 +92,7 @@ def main() -> None:
     torch_module = model_wrapper.get_torch_module()  # Pure [PYTORCH] nn.Module
 
     # 4. [THIS REPO]: Instantiate loss, optimizer, checkpointer, and logger
-    loss_engine = RelativeL2LossEngine()
+    loss_engine = SMARTCombinedRelL2LossEngine()
     optimizer = OptimizerFactory.create(
         optimizer_type="adamw",
         model_parameters=torch_module.parameters(),  # [PYTORCH] parameters

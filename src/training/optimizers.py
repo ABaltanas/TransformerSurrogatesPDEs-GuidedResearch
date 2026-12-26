@@ -756,26 +756,48 @@ class OptimizerController(Optimizer):
         """Reset parameter gradients."""
         self._optimizer.zero_grad()
 
-    def step(self, loss: torch.Tensor, max_grad_norm: Optional[float] = None) -> float:
-        """Execute backward pass, gradient clipping, parameter update, and step health check.
+    def backward(self, loss: torch.Tensor) -> None:
+        """Execute backward pass with optional AMP gradient scaling.
+
+        Accumulates scaled gradients into parameter ``.grad`` buffers without
+        stepping the optimizer, enabling multi-micro-batch gradient accumulation.
 
         Parameters
         ----------
         loss : torch.Tensor
             Scalar loss tensor to backpropagate.
+        """
+        if self.scaler is not None and self.scaler.is_enabled():
+            self.scaler.scale(loss).backward()
+        else:
+            loss.backward()
+
+    def step_accumulated(
+        self,
+        loss_val: float,
+        max_grad_norm: Optional[float] = None,
+    ) -> float:
+        """Clip accumulated gradients, run kill-switch check, and update weights.
+
+        Designed to pair with one or more prior ``backward()`` calls across a
+        gradient accumulation window.
+
+        Parameters
+        ----------
+        loss_val : float
+            Representative scalar loss value (e.g., window mean) forwarded to
+            the kill switch.
         max_grad_norm : Optional[float], default=None
-            Threshold for gradient norm clipping.
+            Maximum gradient norm threshold for clipping.
 
         Returns
         -------
         float
             Gradient norm before clipping (or 0.0 if not computed).
         """
-        loss_val = float(loss.item()) if torch.is_tensor(loss) else float(loss)
         grad_norm = 0.0
 
         if self.scaler is not None and self.scaler.is_enabled():
-            self.scaler.scale(loss).backward()
             if max_grad_norm is not None and self.parameters is not None:
                 self.scaler.unscale_(self._optimizer)
                 norm_tensor = nn.utils.clip_grad_norm_(self.parameters, max_grad_norm)
@@ -791,7 +813,6 @@ class OptimizerController(Optimizer):
             self.scaler.step(self._optimizer)
             self.scaler.update()
         else:
-            loss.backward()
             if max_grad_norm is not None and self.parameters is not None:
                 norm_tensor = nn.utils.clip_grad_norm_(self.parameters, max_grad_norm)
                 grad_norm = float(norm_tensor.item())
@@ -808,6 +829,25 @@ class OptimizerController(Optimizer):
             self.scheduler.step_batch()
 
         return grad_norm
+
+    def step(self, loss: torch.Tensor, max_grad_norm: Optional[float] = None) -> float:
+        """Execute backward pass, gradient clipping, parameter update, and step health check.
+
+        Parameters
+        ----------
+        loss : torch.Tensor
+            Scalar loss tensor to backpropagate.
+        max_grad_norm : Optional[float], default=None
+            Threshold for gradient norm clipping.
+
+        Returns
+        -------
+        float
+            Gradient norm before clipping (or 0.0 if not computed).
+        """
+        loss_val = float(loss.item()) if torch.is_tensor(loss) else float(loss)
+        self.backward(loss)
+        return self.step_accumulated(loss_val=loss_val, max_grad_norm=max_grad_norm)
 
     def record_step_budget(
         self,
