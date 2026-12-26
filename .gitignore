@@ -18,9 +18,8 @@
 *.ckpt
 *.safetensors
 
-# Reference literature PDFs (copyrighted; linked via arXiv/DOI in docs)
-/doc/papers/*.pdf
-/doc/studies/*.pdf
+# Reference literature and local PDFs (copyrighted / generated; linked via arXiv/DOI in docs)
+*.pdf
 
 # Third-party reference repositories
 # (Uncomment / keep ignored if manually cloned; comment out if using git submodule)
