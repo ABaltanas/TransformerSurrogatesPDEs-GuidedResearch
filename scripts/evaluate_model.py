@@ -516,6 +516,16 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Conditioning parameter channels (auto-detected from test partition if None).",
     )
+    parser.add_argument(
+        "--surface_y_index",
+        type=int,
+        default=0,
+        choices=[0, -1],
+        help=(
+            "Axis-2 index of the top contacting surface for SurfVolBatchLoader "
+            "(0 for descending-y ds_plasticity_*, -1 for legacy checkpoints)."
+        ),
+    )
     # uPDEt-KNN Architecture hyperparameters (used when --model_name is uPDEt)
     parser.add_argument(
         "--updet_dim",
@@ -757,6 +767,7 @@ def build_batch_loader(
         test_samples=test_dataset,
         batch_size=args.batch_size,
         stats=stats,
+        surface_y_index=args.surface_y_index,
         num_workers=0,
     )
 
