@@ -22,7 +22,10 @@ from src.training.loggers import CliProgressMonitor, JsonMetricsLogger
 from src.training.losses import (
     CompositePhysicsLossEngine,
     MSELossEngine,
+    PLTPerSampleRelL2LossEngine,
     RelativeL2LossEngine,
+    SMARTCombinedRelL2LossEngine,
+    UPDEtChannelRelL2LossEngine,
 )
 from src.training.optimizers import (
     CompositeKillSwitch,
@@ -183,48 +186,50 @@ def test_die_dataset_loader_numerical_equivalence() -> None:
 
     for use_stats in (None, stats):
         for surface_channels in (1, 2):
-            loader = DieDatasetSurfVolBatchLoader(
-                test_samples=samples,
-                batch_size=2,
-                stats=use_stats,
-                surface_channels=surface_channels,
-            )
-            batch = next(iter(loader.get_test_loader()))
+            for surface_y_index in (0, -1):
+                loader = DieDatasetSurfVolBatchLoader(
+                    test_samples=samples,
+                    batch_size=2,
+                    stats=use_stats,
+                    surface_channels=surface_channels,
+                    surface_y_index=surface_y_index,
+                )
+                batch = next(iter(loader.get_test_loader()))
 
-            # Legacy slice-first-then-normalize reference computation
-            stacked_die = np.stack([s["die_boundary"] for s in samples], axis=0).astype(np.float32)
-            stacked_x0 = np.stack([s["coords_initial"] for s in samples], axis=0).astype(np.float32)
-            stacked_u = np.stack([s["displacements"] for s in samples], axis=0).astype(np.float32)
+                stacked_die = np.stack([s["die_boundary"] for s in samples], axis=0).astype(np.float32)
+                stacked_x0 = np.stack([s["coords_initial"] for s in samples], axis=0).astype(np.float32)
+                stacked_u = np.stack([s["displacements"] for s in samples], axis=0).astype(np.float32)
 
-            ref_geo = (stacked_die - min_pos) / pos_span
-            ref_surf_pos = (stacked_x0[:, :, -1, :] - min_pos) / pos_span
-            ref_vol_pos = (stacked_x0[:, :, :-1, :].reshape(2, -1, 2) - min_pos) / pos_span
+                vol_slice = slice(1, None) if surface_y_index == 0 else slice(None, -1)
+                ref_geo = (stacked_die - min_pos) / pos_span
+                ref_surf_pos = (stacked_x0[:, :, surface_y_index, :] - min_pos) / pos_span
+                ref_vol_pos = (stacked_x0[:, :, vol_slice, :].reshape(2, -1, 2) - min_pos) / pos_span
 
-            raw_surf_u = (
-                stacked_u[:, :, -1, 1:2]
-                if surface_channels == 1
-                else stacked_u[:, :, -1, :]
-            )
-            raw_vol_u = stacked_u[:, :, :-1, :].reshape(2, -1, 2)
+                raw_surf_u = (
+                    stacked_u[:, :, surface_y_index, 1:2]
+                    if surface_channels == 1
+                    else stacked_u[:, :, surface_y_index, :]
+                )
+                raw_vol_u = stacked_u[:, :, vol_slice, :].reshape(2, -1, 2)
 
-            if use_stats is not None:
-                mean = np.array(use_stats["displacements"]["per_channel"]["mean"], dtype=np.float32)
-                std = np.array(use_stats["displacements"]["per_channel"]["std"], dtype=np.float32)
-                if surface_channels == 1:
-                    ref_surf_u = (raw_surf_u - mean[1]) / (std[1] + 1e-8)
+                if use_stats is not None:
+                    mean = np.array(use_stats["displacements"]["per_channel"]["mean"], dtype=np.float32)
+                    std = np.array(use_stats["displacements"]["per_channel"]["std"], dtype=np.float32)
+                    if surface_channels == 1:
+                        ref_surf_u = (raw_surf_u - mean[1]) / (std[1] + 1e-8)
+                    else:
+                        ref_surf_u = (raw_surf_u - mean) / (std + 1e-8)
+                    ref_vol_u = (raw_vol_u - mean) / (std + 1e-8)
                 else:
-                    ref_surf_u = (raw_surf_u - mean) / (std + 1e-8)
-                ref_vol_u = (raw_vol_u - mean) / (std + 1e-8)
-            else:
-                ref_surf_u = raw_surf_u
-                ref_vol_u = raw_vol_u
+                    ref_surf_u = raw_surf_u
+                    ref_vol_u = raw_vol_u
 
-            assert np.allclose(batch.geo.numpy(), ref_geo, atol=1e-6)
-            assert np.allclose(batch.surf_query_pos.numpy(), ref_surf_pos, atol=1e-6)
-            assert np.allclose(batch.vol_query_pos.numpy(), ref_vol_pos, atol=1e-6)
-            assert np.allclose(batch.targets["surf_data"].numpy(), ref_surf_u, atol=1e-6)
-            assert np.allclose(batch.targets["vol_data"].numpy(), ref_vol_u, atol=1e-6)
-            assert np.allclose(batch.targets["displacements"].numpy(), stacked_u, atol=1e-6)
+                assert np.allclose(batch.geo.numpy(), ref_geo, atol=1e-6)
+                assert np.allclose(batch.surf_query_pos.numpy(), ref_surf_pos, atol=1e-6)
+                assert np.allclose(batch.vol_query_pos.numpy(), ref_vol_pos, atol=1e-6)
+                assert np.allclose(batch.targets["surf_data"].numpy(), ref_surf_u, atol=1e-6)
+                assert np.allclose(batch.targets["vol_data"].numpy(), ref_vol_u, atol=1e-6)
+                assert np.allclose(batch.targets["displacements"].numpy(), stacked_u, atol=1e-6)
 
 
 def test_standard_batch_loader() -> None:
@@ -252,6 +257,205 @@ def test_relative_l2_loss_engine() -> None:
     loss, components = engine.compute(predictions, targets, batch)
     assert loss.item() == pytest.approx(1.0, rel=1e-3)
     assert "loss_total" in components
+
+
+def test_smart_combined_rel_l2_loss_engine() -> None:
+    """Test SMARTCombinedRelL2LossEngine matches native SMART RelL2Loss + CombinedLoss."""
+    torch.manual_seed(0)
+    with pytest.raises(ValueError, match="eps must be > 0.0"):
+        SMARTCombinedRelL2LossEngine(eps=0.0)
+    with pytest.raises(ValueError, match="eps must be > 0.0"):
+        SMARTCombinedRelL2LossEngine(eps=-1e-5)
+
+    engine = SMARTCombinedRelL2LossEngine(eps=1e-5)
+
+    def _ref_smart_rel_l2(y_hat: torch.Tensor, y: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+        y_norm = torch.sum(y ** 2, dim=-2)
+        y_norm = y_norm.clone()
+        y_norm[y_norm < eps] = eps
+        diff = torch.sum((y_hat - y) ** 2, dim=-2)
+        return (diff / y_norm).sqrt().mean()
+
+    surf_pred = torch.randn(3, 101, 2, requires_grad=True)
+    surf_true = torch.randn(3, 101, 2)
+    vol_pred = torch.randn(3, 3030, 2, requires_grad=True)
+    vol_true = torch.randn(3, 3030, 2)
+
+    loss, components = engine.compute(
+        {"surf_pred": surf_pred, "vol_pred": vol_pred},
+        {"surf_data": surf_true, "vol_data": vol_true},
+        {},
+    )
+    ref_surf = _ref_smart_rel_l2(surf_pred, surf_true)
+    ref_vol = _ref_smart_rel_l2(vol_pred, vol_true)
+    ref_total = ref_surf + ref_vol
+
+    assert loss.item() == pytest.approx(ref_total.item(), rel=1e-6, abs=1e-6)
+    assert components["loss_surf"] == pytest.approx(ref_surf.item(), rel=1e-6, abs=1e-6)
+    assert components["loss_vol"] == pytest.approx(ref_vol.item(), rel=1e-6, abs=1e-6)
+    assert components["loss_total"] == pytest.approx(ref_total.item(), rel=1e-6, abs=1e-6)
+
+    loss.backward()
+    assert surf_pred.grad is not None and torch.isfinite(surf_pred.grad).all()
+    assert vol_pred.grad is not None and torch.isfinite(vol_pred.grad).all()
+
+    # Verify eps clamping when a channel squared norm is below eps (1e-5)
+    near_zero_true = torch.zeros(2, 10, 2)
+    near_zero_pred = torch.full((2, 10, 2), 1e-3)
+    clamped_loss, clamped_components = engine.compute(
+        {"displacements": near_zero_pred},
+        {"displacements": near_zero_true},
+        {},
+    )
+    expected_clamped = _ref_smart_rel_l2(near_zero_pred, near_zero_true)
+    assert torch.isfinite(clamped_loss)
+    assert clamped_loss.item() == pytest.approx(expected_clamped.item(), rel=1e-6)
+    assert "loss_rel_l2" in clamped_components
+
+    # Verify 4D unified fallback reshaping
+    pred_4d = torch.randn(2, 11, 5, 2)
+    true_4d = torch.randn(2, 11, 5, 2)
+    loss_4d, _ = engine.compute(
+        {"displacements": pred_4d},
+        {"displacements": true_4d},
+        {},
+    )
+    ref_4d = _ref_smart_rel_l2(pred_4d.reshape(2, 55, 2), true_4d.reshape(2, 55, 2))
+    assert loss_4d.item() == pytest.approx(ref_4d.item(), rel=1e-6, abs=1e-6)
+
+
+def test_updet_channel_rel_l2_loss_engine() -> None:
+    """Test UPDEtChannelRelL2LossEngine matches uPDEt paper Appendix B Eq. (6)."""
+    torch.manual_seed(1)
+    with pytest.raises(ValueError, match="eps must be > 0.0"):
+        UPDEtChannelRelL2LossEngine(eps=0.0)
+    with pytest.raises(ValueError, match="eps must be > 0.0"):
+        UPDEtChannelRelL2LossEngine(eps=-1e-8)
+
+    eps = 1e-8
+    engine = UPDEtChannelRelL2LossEngine(eps=eps)
+
+    def _ref_eq6(pred: torch.Tensor, true: torch.Tensor) -> torch.Tensor:
+        p = pred.reshape(pred.shape[0], -1, pred.shape[-1])
+        t = true.reshape(true.shape[0], -1, true.shape[-1])
+        num = torch.linalg.vector_norm(p - t, ord=2, dim=-2)
+        den = torch.linalg.vector_norm(t, ord=2, dim=-2) + eps
+        return num / den
+
+    # Symmetric channels: C_s=2, C_v=2
+    surf_pred = torch.randn(3, 101, 2, requires_grad=True)
+    surf_true = torch.randn(3, 101, 2)
+    vol_pred = torch.randn(3, 3030, 2, requires_grad=True)
+    vol_true = torch.randn(3, 3030, 2)
+
+    loss_sym, comp_sym = engine.compute(
+        {"surf_pred": surf_pred, "vol_pred": vol_pred},
+        {"surf_data": surf_true, "vol_data": vol_true},
+        {},
+    )
+    ref_s = _ref_eq6(surf_pred, surf_true)
+    ref_v = _ref_eq6(vol_pred, vol_true)
+    ref_sym_total = torch.cat([ref_s, ref_v], dim=-1).mean()
+    assert loss_sym.item() == pytest.approx(ref_sym_total.item(), rel=1e-6, abs=1e-6)
+    assert comp_sym["loss_surf"] == pytest.approx(ref_s.mean().item(), rel=1e-6)
+    assert comp_sym["loss_vol"] == pytest.approx(ref_v.mean().item(), rel=1e-6)
+
+    loss_sym.backward()
+    assert surf_pred.grad is not None and torch.isfinite(surf_pred.grad).all()
+    assert vol_pred.grad is not None and torch.isfinite(vol_pred.grad).all()
+
+    # Asymmetric channels: C_s=1, C_v=2 -> equal 1/3 weight per channel
+    surf_pred_asym = torch.randn(2, 101, 1)
+    surf_true_asym = torch.randn(2, 101, 1)
+    vol_pred_asym = torch.randn(2, 500, 2)
+    vol_true_asym = torch.randn(2, 500, 2)
+
+    loss_asym, comp_asym = engine.compute(
+        {"surf_pred": surf_pred_asym, "vol_pred": vol_pred_asym},
+        {"surf_data": surf_true_asym, "vol_data": vol_true_asym},
+        {},
+    )
+    ref_s_asym = _ref_eq6(surf_pred_asym, surf_true_asym)
+    ref_v_asym = _ref_eq6(vol_pred_asym, vol_true_asym)
+    expected_asym = (ref_s_asym.sum(dim=-1) + ref_v_asym.sum(dim=-1)).mean() / 3.0
+    assert loss_asym.item() == pytest.approx(expected_asym.item(), rel=1e-6, abs=1e-6)
+    assert comp_asym["loss_total"] == pytest.approx(expected_asym.item(), rel=1e-6)
+
+    # Unified 4D fallback
+    pred_4d = torch.randn(2, 11, 5, 2)
+    true_4d = torch.randn(2, 11, 5, 2)
+    loss_4d, comp_4d = engine.compute(
+        {"displacements": pred_4d},
+        {"displacements": true_4d},
+        {},
+    )
+    ref_4d = _ref_eq6(pred_4d, true_4d).mean()
+    assert loss_4d.item() == pytest.approx(ref_4d.item(), rel=1e-6, abs=1e-6)
+    assert "loss_rel_l2" in comp_4d
+
+
+def test_plt_per_sample_rel_l2_loss_engine() -> None:
+    """Test PLTPerSampleRelL2LossEngine matches PLT per_sample_relative_l2."""
+    torch.manual_seed(2)
+    with pytest.raises(ValueError, match="eps must be > 0.0"):
+        PLTPerSampleRelL2LossEngine(eps=0.0)
+    with pytest.raises(ValueError, match="eps must be > 0.0"):
+        PLTPerSampleRelL2LossEngine(eps=-1e-8)
+
+    eps = 1e-8
+    engine = PLTPerSampleRelL2LossEngine(eps=eps)
+
+    def _ref_plt(pred: torch.Tensor, true: torch.Tensor) -> torch.Tensor:
+        b = pred.shape[0]
+        num = torch.linalg.vector_norm((pred - true).reshape(b, -1), dim=1)
+        den = torch.linalg.vector_norm(true.reshape(b, -1), dim=1) + eps
+        return (num / den).mean()
+
+    # Full-mesh 4D (B, 101, 31, 2)
+    pred_4d = torch.randn(4, 101, 31, 2, requires_grad=True)
+    true_4d = torch.randn(4, 101, 31, 2)
+    loss_4d, comp_4d = engine.compute(
+        {"displacements": pred_4d},
+        {"displacements": true_4d},
+        {},
+    )
+    ref_4d = _ref_plt(pred_4d, true_4d)
+    assert loss_4d.item() == pytest.approx(ref_4d.item(), rel=1e-6, abs=1e-6)
+    assert comp_4d["loss_rel_l2"] == pytest.approx(ref_4d.item(), rel=1e-6)
+    loss_4d.backward()
+    assert pred_4d.grad is not None and torch.isfinite(pred_4d.grad).all()
+
+    # Subsampled-query 3D (B, 512, 2) using native 'field_pred' fallback
+    pred_3d = torch.randn(4, 512, 2, requires_grad=True)
+    true_3d = torch.randn(4, 512, 2)
+    loss_3d, comp_3d = engine.compute(
+        {"field_pred": pred_3d},
+        {"displacements": true_3d},
+        {},
+    )
+    ref_3d = _ref_plt(pred_3d, true_3d)
+    assert loss_3d.item() == pytest.approx(ref_3d.item(), rel=1e-6, abs=1e-6)
+    assert comp_3d["loss_total"] == pytest.approx(ref_3d.item(), rel=1e-6)
+    loss_3d.backward()
+    assert pred_3d.grad is not None and torch.isfinite(pred_3d.grad).all()
+
+    # Stability when a single standardized node is near zero (no 1000x gradient spike)
+    true_spike = torch.ones(2, 512, 2)
+    true_spike[:, 0, :] = 1e-4
+    pred_spike = true_spike.clone()
+    pred_spike[:, 0, :] = 0.0
+    pred_spike.requires_grad_(True)
+    spike_loss, _ = engine.compute(
+        {"displacements": pred_spike},
+        {"displacements": true_spike},
+        {},
+    )
+    spike_loss.backward()
+    assert torch.isfinite(spike_loss)
+    assert spike_loss.item() < 1e-3
+    assert pred_spike.grad is not None
+    assert torch.isfinite(pred_spike.grad).all()
+    assert pred_spike.grad.abs().max().item() < 0.1
 
 
 def test_composite_physics_loss_engine() -> None:
@@ -303,6 +507,22 @@ def test_composite_physics_loss_engine() -> None:
     )
     assert components_dict["loss_contact"] == pytest.approx(components_sv["loss_contact"])
     assert loss_dict.item() == pytest.approx(loss_sv.item())
+
+    # 3. Verify auto-detection on descending-y orientation (y_idx=0 top, y_idx=-1 bottom)
+    coords_desc = torch.zeros((b, nx, ny, 2), dtype=torch.float32)
+    coords_desc[:, :, 0, 1] = 15.0
+    coords_desc[:, :, -1, 1] = -0.1
+    pred_u_desc = torch.zeros((b, nx, ny, 2), dtype=torch.float32)
+    pred_u_desc[:, :, 0, 1] = 10.0  # 15 + 10 = 25 mm > die (20 mm) -> penetration 5 mm
+    loss_desc, comp_desc = engine.compute(
+        {"displacements": pred_u_desc},
+        {"displacements": true_u},
+        {"coords_initial": coords_desc, "die_boundary_raw": die_raw},
+    )
+    assert comp_desc["loss_contact"] == pytest.approx(25.0)
+    assert loss_desc.item() == pytest.approx(
+        comp_desc["loss_rel_l2"] + comp_desc["loss_contact"]
+    )
 
 
 def test_optimizer_and_checkpoint_handler() -> None:
@@ -395,13 +615,13 @@ def test_reconstruct_predictions_dynamic_shapes_and_channels() -> None:
     )
     assert out_with_batch["displacements"].shape == (b, nx, ny, 2)
     assert torch.allclose(out_with_batch["displacements"], out_no_batch["displacements"])
-    assert torch.allclose(out_with_batch["displacements"][:, :, -1, :], surf_pred)
+    assert torch.allclose(out_with_batch["displacements"][:, :, 0, :], surf_pred)
     assert torch.allclose(
-        out_with_batch["displacements"][:, :, :-1, :],
+        out_with_batch["displacements"][:, :, 1:, :],
         vol_pred.reshape(b, nx, ny - 1, 2),
     )
 
-    # 2. surface_channels=1 zero-fills u_x along the top surface
+    # 2. surface_channels=1 zero-fills u_x along the top surface (y_idx=0)
     loader_1ch = DieDatasetSurfVolBatchLoader(surface_channels=1)
     surf_pred_1ch = torch.ones((b, nx, 1), dtype=torch.float32) * -3.0
     out_1ch = loader_1ch.reconstruct_predictions(
@@ -409,10 +629,28 @@ def test_reconstruct_predictions_dynamic_shapes_and_channels() -> None:
         batch=mock_batch,
     )
     assert out_1ch["displacements"].shape == (b, nx, ny, 2)
-    assert torch.all(out_1ch["displacements"][:, :, -1, 0] == 0.0)
-    assert torch.all(out_1ch["displacements"][:, :, -1, 1] == -3.0)
+    assert torch.all(out_1ch["displacements"][:, :, 0, 0] == 0.0)
+    assert torch.all(out_1ch["displacements"][:, :, 0, 1] == -3.0)
 
-    # 3. Non-divisible volume length without metadata raises ValueError
+    # 3. Legacy surface_y_index=-1 preserves bottom-concatenated layout
+    loader_legacy = DieDatasetSurfVolBatchLoader(surface_channels=2, surface_y_index=-1)
+    out_legacy = loader_legacy.reconstruct_predictions(
+        {"surf_pred": surf_pred, "vol_pred": vol_pred},
+        batch=mock_batch,
+    )
+    assert torch.allclose(out_legacy["displacements"][:, :, -1, :], surf_pred)
+    assert torch.allclose(
+        out_legacy["displacements"][:, :, :-1, :],
+        vol_pred.reshape(b, nx, ny - 1, 2),
+    )
+
+    # 4. Invalid surface_y_index raises ValueError
+    with pytest.raises(ValueError, match="surface_y_index must be 0 or -1"):
+        DieDatasetSurfVolBatchLoader(surface_y_index=1)
+    with pytest.raises(ValueError, match="surface_y_index must be 0 or -1"):
+        DieDatasetSurfVolBatchLoader(surface_y_index=True)  # type: ignore[arg-type]
+
+    # 5. Non-divisible volume length without metadata raises ValueError
     bad_vol = torch.zeros((b, nx * (ny - 1) + 1, 2), dtype=torch.float32)
     with pytest.raises(ValueError, match="not divisible"):
         loader_2ch.reconstruct_predictions(
@@ -1285,6 +1523,378 @@ def test_training_engine_convergence_rate_integration() -> None:
         assert latest_payload["kill_switch_state_dict"]["epochs_seen"] == 4
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+class _LinearDictModelWrapper:
+    """Minimal dict-based linear ModelWrapper for deterministic accumulation tests."""
+
+    EXPECTED_BATCH_TYPE = dict
+
+    def __init__(self, in_features: int = 4, out_features: int = 2) -> None:
+        self._module = nn.Linear(in_features, out_features)
+
+    def forward(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        """Project input tensor to displacement predictions."""
+        return {"displacements": self._module(batch["inputs"])}
+
+    def get_torch_module(self) -> nn.Module:
+        """Return underlying linear module."""
+        return self._module
+
+
+class _DeterministicDictBatchLoader:
+    """Deterministic non-shuffling dict BatchLoader with configurable drop_last."""
+
+    BATCH_TYPE = dict
+
+    def __init__(
+        self,
+        inputs: torch.Tensor,
+        targets: torch.Tensor,
+        batch_size: int,
+        drop_last: bool = False,
+    ) -> None:
+        from torch.utils.data import DataLoader, TensorDataset
+
+        self._drop_last: bool = bool(drop_last)
+        dataset = TensorDataset(inputs, targets)
+
+        def _collate(rows: list) -> Dict[str, object]:
+            xs = torch.stack([r[0] for r in rows], dim=0)
+            ys = torch.stack([r[1] for r in rows], dim=0)
+            return {"inputs": xs, "targets": {"displacements": ys}}
+
+        self._train_loader = DataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            drop_last=self._drop_last,
+            collate_fn=_collate,
+        )
+        self._val_loader = DataLoader(
+            dataset,
+            batch_size=len(inputs),
+            shuffle=False,
+            drop_last=False,
+            collate_fn=_collate,
+        )
+
+    def get_train_loader(self):
+        """Return deterministic training loader."""
+        return self._train_loader
+
+    def get_val_loader(self):
+        """Return full-batch validation loader."""
+        return self._val_loader
+
+    def reconstruct_predictions(
+        self,
+        predictions: Dict[str, torch.Tensor],
+        batch: Dict[str, object],
+    ) -> Dict[str, torch.Tensor]:
+        """Pass-through reconstruction."""
+        del batch
+        return predictions
+
+
+@pytest.mark.parametrize("optimizer_type", ["adamw", "lion"])
+def test_gradient_accumulation_exact_equivalence(optimizer_type: str) -> None:
+    """Verify BS=2, K=4 matches BS=8, K=1 identically across AdamW and Lion."""
+    from src.training.budgets import StepBudget
+    from src.training.schedulers import CosineAnnealingPolicy, LRSchedulerStage, SequentialLRScheduler
+
+    torch.manual_seed(123)
+    inputs = torch.randn(8, 4)
+    targets = torch.randn(8, 2)
+    initial_state = _LinearDictModelWrapper().get_torch_module().state_dict()
+    flops_per_step = 100.0
+
+    def _run(batch_size: int, accum_steps: int) -> tuple:
+        temp_dir = Path(tempfile.mkdtemp(prefix="test_grad_accum_eq_"))
+        try:
+            wrapper = _LinearDictModelWrapper()
+            wrapper.get_torch_module().load_state_dict(
+                {k: v.clone() for k, v in initial_state.items()}
+            )
+            loader = _DeterministicDictBatchLoader(
+                inputs=inputs,
+                targets=targets,
+                batch_size=batch_size,
+                drop_last=True,
+            )
+            ctrl = OptimizerFactory.create(
+                optimizer_type=optimizer_type,
+                model_parameters=wrapper.get_torch_module().parameters(),
+                lr=1e-2,
+                weight_decay=1e-3,
+                scheduler_type=None,
+                epochs=3,
+            )
+            ctrl.scheduler = SequentialLRScheduler(
+                stages=[
+                    LRSchedulerStage(
+                        optimizer=ctrl._optimizer,
+                        policy=CosineAnnealingPolicy(min_lr=1e-4),
+                        budget=StepBudget(max_steps=3),
+                    )
+                ]
+            )
+            engine = TrainingEngine(
+                model_wrapper=wrapper,
+                batch_loader=loader,
+                loss_engine=MSELossEngine(),
+                optimizer=ctrl,
+                checkpointer=TorchCheckpointHandler(checkpoint_dir=temp_dir, keep_last_n=1),
+                logger=CliProgressMonitor(batch_size=batch_size),
+                flops_per_step=flops_per_step,
+                gradient_accumulation_steps=accum_steps,
+            )
+            summary = engine.train(
+                epochs=3,
+                device=torch.device("cpu"),
+                max_grad_norm=1.0,
+            )
+            step_budget = ctrl.scheduler.stages[0].budget
+            assert isinstance(step_budget, StepBudget)
+            params = {
+                k: v.detach().clone()
+                for k, v in wrapper.get_torch_module().state_dict().items()
+            }
+            return params, summary, step_budget.elapsed_steps
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    params_ref, summary_ref, steps_ref = _run(batch_size=8, accum_steps=1)
+    params_acc, summary_acc, steps_acc = _run(batch_size=2, accum_steps=4)
+
+    assert steps_acc == steps_ref == 3
+    assert summary_acc["cumulative_flops"] == pytest.approx(summary_ref["cumulative_flops"])
+    assert summary_acc["cumulative_flops"] == pytest.approx(3.0 * flops_per_step)
+    assert summary_acc["best_val_loss"] == pytest.approx(
+        summary_ref["best_val_loss"],
+        rel=1e-5,
+        abs=1e-6,
+    )
+    for name in params_ref:
+        assert torch.allclose(params_acc[name], params_ref[name], atol=1e-6, rtol=1e-5)
+
+
+def test_gradient_accumulation_drop_last_and_partial_window() -> None:
+    """Verify accumulation-window drop_last trimming and partial-window rescaling."""
+    torch.manual_seed(7)
+    inputs_10 = torch.randn(10, 4)
+    targets_10 = torch.randn(10, 2)
+    base_state = _LinearDictModelWrapper().get_torch_module().state_dict()
+
+    # 1. drop_last=True with 10 samples, BS=2, K=4 -> 5 micro-batches -> 1 step (4 batches)
+    temp_dir = Path(tempfile.mkdtemp(prefix="test_grad_accum_drop_"))
+    try:
+        wrapper = _LinearDictModelWrapper()
+        loader = _DeterministicDictBatchLoader(
+            inputs=inputs_10,
+            targets=targets_10,
+            batch_size=2,
+            drop_last=True,
+        )
+        ctrl = OptimizerFactory.create_adamw(
+            wrapper.get_torch_module().parameters(),
+            lr=1e-2,
+            scheduler_type=None,
+            epochs=1,
+        )
+        engine = TrainingEngine(
+            model_wrapper=wrapper,
+            batch_loader=loader,
+            loss_engine=MSELossEngine(),
+            optimizer=ctrl,
+            checkpointer=TorchCheckpointHandler(checkpoint_dir=temp_dir, keep_last_n=1),
+            logger=CliProgressMonitor(batch_size=2),
+            flops_per_step=50.0,
+            gradient_accumulation_steps=4,
+        )
+        summary = engine.train(epochs=1, device=torch.device("cpu"))
+        assert summary["cumulative_flops"] == pytest.approx(50.0)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+    # 2. drop_last=True with fewer micro-batches than K raises ValueError
+    temp_dir = Path(tempfile.mkdtemp(prefix="test_grad_accum_err_"))
+    try:
+        wrapper = _LinearDictModelWrapper()
+        loader = _DeterministicDictBatchLoader(
+            inputs=inputs_10[:4],
+            targets=targets_10[:4],
+            batch_size=2,
+            drop_last=True,
+        )
+        ctrl = OptimizerFactory.create_adamw(
+            wrapper.get_torch_module().parameters(),
+            lr=1e-2,
+            scheduler_type=None,
+            epochs=1,
+        )
+        engine = TrainingEngine(
+            model_wrapper=wrapper,
+            batch_loader=loader,
+            loss_engine=MSELossEngine(),
+            optimizer=ctrl,
+            checkpointer=TorchCheckpointHandler(checkpoint_dir=temp_dir, keep_last_n=1),
+            logger=CliProgressMonitor(batch_size=2),
+            gradient_accumulation_steps=4,
+        )
+        with pytest.raises(ValueError, match="fewer than gradient_accumulation_steps"):
+            engine.train(epochs=1, device=torch.device("cpu"))
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+    # 3. drop_last=False with 6 samples, BS=2, K=4 -> partial window scaled by 1/3
+    inputs_6 = inputs_10[:6]
+    targets_6 = targets_10[:6]
+
+    def _run_partial(batch_size: int, accum_steps: int) -> Dict[str, torch.Tensor]:
+        run_dir = Path(tempfile.mkdtemp(prefix="test_grad_accum_partial_"))
+        try:
+            wrap = _LinearDictModelWrapper()
+            wrap.get_torch_module().load_state_dict(
+                {k: v.clone() for k, v in base_state.items()}
+            )
+            ldr = _DeterministicDictBatchLoader(
+                inputs=inputs_6,
+                targets=targets_6,
+                batch_size=batch_size,
+                drop_last=False,
+            )
+            opt = OptimizerFactory.create_adamw(
+                wrap.get_torch_module().parameters(),
+                lr=1e-2,
+                scheduler_type=None,
+                epochs=2,
+            )
+            eng = TrainingEngine(
+                model_wrapper=wrap,
+                batch_loader=ldr,
+                loss_engine=MSELossEngine(),
+                optimizer=opt,
+                checkpointer=TorchCheckpointHandler(checkpoint_dir=run_dir, keep_last_n=1),
+                logger=CliProgressMonitor(batch_size=batch_size),
+                gradient_accumulation_steps=accum_steps,
+            )
+            eng.train(epochs=2, device=torch.device("cpu"), max_grad_norm=1.0)
+            return {
+                k: v.detach().clone()
+                for k, v in wrap.get_torch_module().state_dict().items()
+            }
+        finally:
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+    params_full = _run_partial(batch_size=6, accum_steps=1)
+    params_part = _run_partial(batch_size=2, accum_steps=4)
+    for name in params_full:
+        assert torch.allclose(params_part[name], params_full[name], atol=1e-6, rtol=1e-5)
+
+
+def test_gradient_accumulation_validation_and_cli_helpers() -> None:
+    """Verify validation guards and cli_helpers integration for accumulation flags."""
+    import argparse
+
+    from scripts.training.runners.cli_helpers import (
+        add_dynamic_scheduler_and_safeguard_args,
+        append_dynamic_and_safeguard_cli_args,
+        build_engine_accumulation_kwargs,
+        format_dynamic_and_safeguard_audit_lines,
+        validate_accumulation_config,
+    )
+    from src.training.interfaces import Optimizer as BaseOptimizer
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="test_grad_accum_val_"))
+    try:
+        wrapper = _LinearDictModelWrapper()
+        loader = _DeterministicDictBatchLoader(
+            inputs=torch.randn(4, 4),
+            targets=torch.randn(4, 2),
+            batch_size=2,
+        )
+        ctrl = OptimizerFactory.create_adamw(
+            wrapper.get_torch_module().parameters(),
+            lr=1e-3,
+            scheduler_type=None,
+            epochs=1,
+        )
+
+        for bad_k in (0, -2, True):
+            with pytest.raises(ValueError, match="gradient_accumulation_steps"):
+                TrainingEngine(
+                    model_wrapper=wrapper,
+                    batch_loader=loader,
+                    loss_engine=MSELossEngine(),
+                    optimizer=ctrl,
+                    checkpointer=TorchCheckpointHandler(checkpoint_dir=temp_dir, keep_last_n=1),
+                    logger=CliProgressMonitor(batch_size=2),
+                    gradient_accumulation_steps=bad_k,  # type: ignore[arg-type]
+                )
+            with pytest.raises(ValueError, match="gradient_accumulation_steps"):
+                validate_accumulation_config({"gradient_accumulation_steps": bad_k})
+
+        with pytest.raises(ValueError, match="drop_last"):
+            validate_accumulation_config({"drop_last": "yes"})
+
+        class _BareOptimizer(BaseOptimizer):
+            def step(self, loss: torch.Tensor, max_grad_norm=None) -> float:
+                del loss, max_grad_norm
+                return 0.0
+
+            def epoch_step(self, metric=None) -> float:
+                del metric
+                return 1e-3
+
+        with pytest.raises(TypeError, match="backward\\(\\)"):
+            TrainingEngine(
+                model_wrapper=wrapper,
+                batch_loader=loader,
+                loss_engine=MSELossEngine(),
+                optimizer=_BareOptimizer(ctrl._optimizer),
+                checkpointer=TorchCheckpointHandler(checkpoint_dir=temp_dir, keep_last_n=1),
+                logger=CliProgressMonitor(batch_size=2),
+                gradient_accumulation_steps=2,
+            )
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--batch_size", type=int, default=8)
+        parser.add_argument("--epochs", type=int, default=10)
+        add_dynamic_scheduler_and_safeguard_args(parser, include_min_lr=True)
+
+        args_default = parser.parse_args([])
+        assert build_engine_accumulation_kwargs(args_default) == {
+            "gradient_accumulation_steps": 1
+        }
+        assert args_default.drop_last is False
+        default_audit = "\n".join(format_dynamic_and_safeguard_audit_lines(args_default))
+        assert "gradient_accumulation_steps" not in default_audit
+        assert "drop_last" not in default_audit
+
+        cmd_default: list[str] = []
+        append_dynamic_and_safeguard_cli_args(cmd_default, {})
+        assert cmd_default == []
+
+        args_active = parser.parse_args(["--gradient-accumulation-steps", "4", "--drop-last"])
+        assert build_engine_accumulation_kwargs(args_active) == {
+            "gradient_accumulation_steps": 4
+        }
+        assert args_active.drop_last is True
+        active_audit = "\n".join(format_dynamic_and_safeguard_audit_lines(args_active))
+        assert "gradient_accumulation_steps:  4" in active_audit
+        assert "effective_batch_size:         32" in active_audit
+        assert "drop_last:                    True" in active_audit
+
+        cmd_active: list[str] = []
+        append_dynamic_and_safeguard_cli_args(
+            cmd_active,
+            {"gradient_accumulation_steps": 4, "drop_last": True},
+        )
+        assert cmd_active == ["--gradient-accumulation-steps", "4", "--drop-last"]
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
 
 
 
