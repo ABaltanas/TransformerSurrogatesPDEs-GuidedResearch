@@ -29,6 +29,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from scripts.training.runners.cli_helpers import (
     SCHEDULER_CHOICES,
     add_dynamic_scheduler_and_safeguard_args,
+    apply_float32_matmul_precision,
     build_dynamic_trigger_from_args,
     build_engine_accumulation_kwargs,
     build_engine_budget_kwargs,
@@ -380,6 +381,7 @@ def main() -> None:
     np.random.seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
+    matmul_precision = apply_float32_matmul_precision(args)
 
     device = torch.device(args.device)
     print("=" * 80)
@@ -397,6 +399,7 @@ def main() -> None:
             f"drop_last={args.drop_last})"
         )
     print(f"Mixed Precision (AMP):  {args.use_amp}")
+    print(f"FP32 Matmul Precision:  {matmul_precision}")
     print("=" * 80)
 
     # 2. Ingest Normalization Moments

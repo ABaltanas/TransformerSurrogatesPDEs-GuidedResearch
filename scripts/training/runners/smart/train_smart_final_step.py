@@ -28,6 +28,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from scripts.training.runners.cli_helpers import (
     SCHEDULER_CHOICES,
     add_dynamic_scheduler_and_safeguard_args,
+    apply_float32_matmul_precision,
     build_dynamic_trigger_from_args,
     build_engine_accumulation_kwargs,
     build_engine_budget_kwargs,
@@ -305,6 +306,7 @@ def main() -> None:
     np.random.seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
+    matmul_precision = apply_float32_matmul_precision(args)
 
     device = torch.device(args.device)
     print("=" * 80)
@@ -312,6 +314,7 @@ def main() -> None:
     print(f"Target Hardware Device: {device}")
     print(f"Data Directory:         {args.data_dir}")
     print(f"Models Save Directory:  {args.models_dir}")
+    print(f"FP32 Matmul Precision:  {matmul_precision}")
     if args.gradient_accumulation_steps > 1 or args.drop_last:
         eff_bs = args.batch_size * args.gradient_accumulation_steps
         print(

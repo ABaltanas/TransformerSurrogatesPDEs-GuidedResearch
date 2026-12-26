@@ -309,6 +309,7 @@ class TrainingEngine:
                     train_loss=train_metrics.get("loss_total", None),
                     best_val_loss=best_val_loss,
                     epoch=epoch,
+                    elapsed_train_seconds=self.elapsed_train_seconds,
                 )
 
             if rollback_reason is not None and self.safeguard is not None:

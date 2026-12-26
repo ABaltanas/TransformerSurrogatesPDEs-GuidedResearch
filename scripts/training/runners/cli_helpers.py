@@ -43,6 +43,12 @@ SAFEGUARD_MODE_CHOICES: Tuple[str, ...] = (
 
 SAFEGUARD_RESTORE_CHOICES: Tuple[str, ...] = ("best", "latest")
 
+FLOAT32_MATMUL_PRECISION_CHOICES: Tuple[str, ...] = (
+    "highest",
+    "high",
+    "medium",
+)
+
 OPTIONAL_BUDGET_KEYS: FrozenSet[str] = frozenset(
     {
         "wall_clock_hours",
@@ -57,6 +63,12 @@ OPTIONAL_ACCUMULATION_KEYS: FrozenSet[str] = frozenset(
     {
         "gradient_accumulation_steps",
         "drop_last",
+    }
+)
+
+OPTIONAL_PRECISION_KEYS: FrozenSet[str] = frozenset(
+    {
+        "float32_matmul_precision",
     }
 )
 
@@ -82,7 +94,31 @@ OPTIONAL_DYNAMIC_AND_SAFEGUARD_KEYS: FrozenSet[str] = (
     )
     | OPTIONAL_BUDGET_KEYS
     | OPTIONAL_ACCUMULATION_KEYS
+    | OPTIONAL_PRECISION_KEYS
 )
+
+
+def add_precision_args(parser: argparse.ArgumentParser) -> None:
+    """Register float32 matmul precision CLI argument.
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        Target argument parser to extend in-place.
+    """
+    parser.add_argument(
+        "--float32-matmul-precision",
+        "--float32_matmul_precision",
+        type=str,
+        default="high",
+        choices=list(FLOAT32_MATMUL_PRECISION_CHOICES),
+        dest="float32_matmul_precision",
+        help=(
+            "PyTorch float32 matmul precision policy applied uniformly across "
+            "all architectures ('high' enables TF32 Tensor Cores on Ampere+ "
+            "with FP32 storage; 'highest' forces strict IEEE FP32; default: 'high')."
+        ),
+    )
 
 
 def add_accumulation_args(parser: argparse.ArgumentParser) -> None:
@@ -339,6 +375,7 @@ def add_dynamic_scheduler_and_safeguard_args(
     )
     add_budget_args(parser)
     add_accumulation_args(parser)
+    add_precision_args(parser)
 
 
 def build_kill_switch_from_args(args: argparse.Namespace) -> Optional[KillSwitch]:
@@ -597,12 +634,25 @@ def build_safeguard_from_args(
             f"Unsupported safeguard_mode '{mode}'. Expected one of {SAFEGUARD_MODE_CHOICES}."
         )
 
+    min_train_seconds = 0.0
+    wall_clock_hours_arg = getattr(args, "wall_clock_hours", None)
+    if (
+        wall_clock_hours_arg is not None
+        and warmup_budget_ratio_arg is not None
+        and warmup_epochs_arg is None
+    ):
+        min_train_seconds = (
+            float(wall_clock_hours_arg) * 3600.0 * float(warmup_budget_ratio_arg)
+        )
+
     return RollbackWeightSafeguard(
         policy=policy,
         lr_decay_factor=float(getattr(args, "lr_decay_factor", 0.5)),
         max_rollbacks=int(getattr(args, "safeguard_max_rollbacks", 5)),
         min_lr=float(getattr(args, "min_lr", 1e-6)),
         restore_source=getattr(args, "safeguard_restore_source", "best"),
+        stop_on_min_lr=bool(getattr(args, "stop_below_min_lr", False)),
+        min_train_seconds=min_train_seconds,
     )
 
 
@@ -732,6 +782,7 @@ def format_dynamic_and_safeguard_audit_lines(source: Any) -> List[str]:
 
     lines.extend(format_budget_audit_lines(source))
     lines.extend(format_accumulation_audit_lines(source))
+    lines.extend(format_precision_audit_lines(source))
 
     safeguard_mode = _get_field(source, "safeguard_mode", "none") or "none"
     lines.append(f"  safeguard_mode:               {safeguard_mode}")
@@ -775,6 +826,59 @@ def format_accumulation_audit_lines(source: Any) -> List[str]:
             lines.append(f"  effective_batch_size:         {int(batch_size) * grad_accum}")
         lines.append(f"  drop_last:                    {drop_last}")
     return lines
+
+
+def format_precision_audit_lines(source: Any) -> List[str]:
+    """Format ``float32_matmul_precision`` setting for ``parametros.txt``."""
+    mode = _get_field(source, "float32_matmul_precision", None)
+    if mode is None:
+        return []
+    return [f"  float32_matmul_precision:     {mode}"]
+
+
+def validate_precision_config(source: Any) -> None:
+    """Validate ``float32_matmul_precision`` policy if provided.
+
+    Parameters
+    ----------
+    source : Any
+        Configuration mapping or CLI argument namespace.
+
+    Raises
+    ------
+    ValueError
+        If ``float32_matmul_precision`` is not one of
+        ``('highest', 'high', 'medium')``.
+    """
+    mode = _get_field(source, "float32_matmul_precision", None)
+    if mode is not None and str(mode) not in FLOAT32_MATMUL_PRECISION_CHOICES:
+        raise ValueError(
+            f"Unsupported float32_matmul_precision '{mode}'. "
+            f"Expected one of {FLOAT32_MATMUL_PRECISION_CHOICES}."
+        )
+
+
+def apply_float32_matmul_precision(source: Any) -> str:
+    """Apply ``torch.set_float32_matmul_precision`` from CLI args or config dict.
+
+    Parameters
+    ----------
+    source : Any
+        Parsed ``argparse.Namespace`` or configuration mapping.
+
+    Returns
+    -------
+    str
+        Applied precision policy string (defaults to ``'high'`` when unset).
+    """
+    validate_precision_config(source)
+    raw_mode = _get_field(source, "float32_matmul_precision", None)
+    mode = "high" if raw_mode is None else str(raw_mode)
+    import torch
+
+    if hasattr(torch, "set_float32_matmul_precision"):
+        torch.set_float32_matmul_precision(mode)
+    return mode
 
 
 def validate_accumulation_config(source: Any) -> None:
@@ -902,6 +1006,7 @@ def validate_budget_config(source: Any) -> None:
         )
 
     validate_accumulation_config(source)
+    validate_precision_config(source)
 
 
 def validate_dynamic_and_safeguard_config(run_config: Dict[str, Any]) -> None:
@@ -1021,6 +1126,16 @@ def append_budget_cli_args(
         cmd.append("--sync-cuda-timing")
 
 
+def append_precision_cli_args(
+    cmd: List[str],
+    run_config: Dict[str, Any],
+) -> None:
+    """Append ``--float32-matmul-precision`` when explicitly set in ``run_config``."""
+    mode = run_config.get("float32_matmul_precision")
+    if mode is not None:
+        cmd.extend(["--float32-matmul-precision", str(mode)])
+
+
 def append_accumulation_cli_args(
     cmd: List[str],
     run_config: Dict[str, Any],
@@ -1080,6 +1195,7 @@ def append_dynamic_and_safeguard_cli_args(
 
     append_budget_cli_args(cmd, run_config)
     append_accumulation_cli_args(cmd, run_config)
+    append_precision_cli_args(cmd, run_config)
 
     safeguard_mode = run_config.get("safeguard_mode")
     if safeguard_mode is not None and safeguard_mode != "none":
