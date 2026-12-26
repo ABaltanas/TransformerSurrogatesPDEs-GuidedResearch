@@ -17,6 +17,8 @@ import torch.nn as nn
 from scripts.training.runners.cli_helpers import (
     OPTIONAL_BUDGET_KEYS,
     add_dynamic_scheduler_and_safeguard_args,
+    append_dynamic_and_safeguard_cli_args,
+    apply_float32_matmul_precision,
     build_dynamic_trigger_from_args,
     build_engine_budget_kwargs,
     build_kill_switch_from_args,
@@ -25,6 +27,7 @@ from scripts.training.runners.cli_helpers import (
     format_dynamic_and_safeguard_audit_lines,
     restore_compute_telemetry,
     validate_budget_config,
+    validate_precision_config,
 )
 from src.training.budgets import FLOPsBudget, WallClockBudget
 from src.training.checkpoints import TorchCheckpointHandler
@@ -1114,3 +1117,200 @@ def test_empirical_replay_bs16_powerlaw_and_bs8_safeguard() -> None:
             break
         best_val = min(best_val, row["val"])
     assert first_trigger_ep == 78
+
+
+def test_safeguard_wallclock_warmup_and_clamp_on_min_lr() -> None:
+    """Verify time-based spike warmup suppression and stop_on_min_lr=False clamping."""
+    policy = CompositeSafeguardPolicy(
+        [
+            NumericalDivergencePolicy(),
+            CompositeSafeguardPolicy(
+                [
+                    ValSpikeSafeguardPolicy(
+                        median_window=5,
+                        median_factor=2.0,
+                        best_factor=2.5,
+                        min_epochs=0,
+                    ),
+                    TrainSpikeSafeguardPolicy(
+                        median_window=5,
+                        median_factor=1.5,
+                        min_epochs=0,
+                    ),
+                ],
+                mode="and",
+            ),
+        ],
+        mode="or",
+    )
+
+    with pytest.raises(ValueError, match="min_train_seconds"):
+        RollbackWeightSafeguard(policy=policy, min_train_seconds=-1.0)
+    with pytest.raises(ValueError, match="min_train_seconds"):
+        RollbackWeightSafeguard(policy=policy, min_train_seconds=float("nan"))
+    with pytest.raises(ValueError, match="stop_on_min_lr"):
+        RollbackWeightSafeguard(
+            policy=policy,
+            stop_on_min_lr="no",  # type: ignore[arg-type]
+        )
+
+    sg = RollbackWeightSafeguard(
+        policy=policy,
+        lr_decay_factor=0.5,
+        min_lr=1e-6,
+        max_rollbacks=5,
+        stop_on_min_lr=False,
+        min_train_seconds=900.0,
+    )
+
+    # Seed healthy rolling history during time warmup (elapsed < 900s)
+    for ep in range(1, 5):
+        assert (
+            sg.check_epoch(
+                val_loss=1.0,
+                train_loss=1.0,
+                best_val_loss=1.0,
+                epoch=ep,
+                elapsed_train_seconds=100.0 * ep,
+            )
+            is None
+        )
+
+    # Huge simultaneous val+train spike is suppressed during time warmup
+    assert (
+        sg.check_epoch(
+            val_loss=5.0,
+            train_loss=5.0,
+            best_val_loss=1.0,
+            epoch=5,
+            elapsed_train_seconds=500.0,
+        )
+        is None
+    )
+
+    # Numerical divergence (NaN) MUST still trigger during time warmup
+    nan_reason = sg.check_epoch(
+        val_loss=float("nan"),
+        train_loss=1.0,
+        best_val_loss=1.0,
+        epoch=6,
+        elapsed_train_seconds=600.0,
+    )
+    assert nan_reason is not None and "numerical divergence" in nan_reason
+
+    # Once elapsed_train_seconds >= min_train_seconds, spike triggers immediately
+    spike_reason = sg.check_epoch(
+        val_loss=5.0,
+        train_loss=5.0,
+        best_val_loss=1.0,
+        epoch=7,
+        elapsed_train_seconds=900.0,
+    )
+    assert spike_reason is not None and "ValSpike" in spike_reason and "TrainSpike" in spike_reason
+
+    # Rollback with stop_on_min_lr=False clamps LR at min_lr instead of raising StopIteration
+    with tempfile.TemporaryDirectory(prefix="test_sg_clamp_") as tmp:
+        model = nn.Linear(4, 2)
+        ctrl = OptimizerFactory.create_adamw(
+            model.parameters(),
+            lr=1.5e-6,
+            scheduler_type=None,
+            epochs=5,
+        )
+        checkpointer = TorchCheckpointHandler(checkpoint_dir=Path(tmp), keep_last_n=1)
+        checkpointer.save(
+            epoch=1,
+            model=model,
+            metrics={"loss_total": 1.0},
+            is_best=True,
+            **ctrl.get_state_dict(),
+        )
+        event = sg.execute_rollback(
+            model=model,
+            optimizer_controller=ctrl,
+            checkpointer=checkpointer,
+            device=torch.device("cpu"),
+            epoch=7,
+            reason=spike_reason,
+        )
+        assert event["old_lr"] == pytest.approx(1.5e-6)
+        assert event["new_lr"] == pytest.approx(1e-6)
+        assert ctrl.get_learning_rate() == pytest.approx(1e-6)
+
+
+def test_cli_helpers_precision_and_wallclock_safeguard_wiring() -> None:
+    """Verify float32_matmul_precision CLI/audit/validation and safeguard wiring."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--epochs", type=int, default=10000)
+    parser.add_argument("--scheduler", type=str, default="warmup_cosine")
+    parser.add_argument(
+        "--early-stopping-patience",
+        type=int,
+        default=None,
+        dest="early_stopping_patience",
+    )
+    parser.add_argument(
+        "--convergence-window",
+        type=int,
+        default=None,
+        dest="convergence_window",
+    )
+    parser.add_argument(
+        "--stopping-min-epochs",
+        type=int,
+        default=0,
+        dest="stopping_min_epochs",
+    )
+    add_dynamic_scheduler_and_safeguard_args(parser, include_min_lr=True)
+
+    # 1. Default precision is 'high' and wall-clock safeguard disables StopIteration on min_lr
+    args = parser.parse_args(
+        [
+            "--wall-clock-hours",
+            "18.0",
+            "--warmup-budget-ratio",
+            "0.05",
+            "--safeguard-mode",
+            "val_and_train",
+        ]
+    )
+    assert args.float32_matmul_precision == "high"
+    sg = build_safeguard_from_args(args, total_epochs=10000)
+    assert sg is not None
+    assert sg.stop_on_min_lr is False
+    assert sg.min_train_seconds == pytest.approx(18.0 * 3600.0 * 0.05)
+
+    # When --stop-below-min-lr is passed, safeguard enables StopIteration on min_lr
+    args_stop = parser.parse_args(
+        [
+            "--stop-below-min-lr",
+            "--safeguard-mode",
+            "val_and_train",
+            "--float32-matmul-precision",
+            "highest",
+        ]
+    )
+    sg_stop = build_safeguard_from_args(args_stop)
+    assert sg_stop is not None
+    assert sg_stop.stop_on_min_lr is True
+    assert sg_stop.min_train_seconds == 0.0
+
+    # Validation & CLI forwarding for precision
+    with pytest.raises(ValueError, match="float32_matmul_precision"):
+        validate_precision_config({"float32_matmul_precision": "invalid"})
+
+    audit = "\n".join(format_dynamic_and_safeguard_audit_lines(args_stop))
+    assert "float32_matmul_precision:     highest" in audit
+
+    cmd: List[str] = []
+    append_dynamic_and_safeguard_cli_args(cmd, {"float32_matmul_precision": "highest"})
+    assert cmd == ["--float32-matmul-precision", "highest"]
+
+    # apply_float32_matmul_precision applies cleanly and restores original precision
+    prev_precision = torch.get_float32_matmul_precision()
+    try:
+        applied = apply_float32_matmul_precision(args_stop)
+        assert applied == "highest"
+        assert torch.get_float32_matmul_precision() == "highest"
+    finally:
+        torch.set_float32_matmul_precision(prev_precision)
