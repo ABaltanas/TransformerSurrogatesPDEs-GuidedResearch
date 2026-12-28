@@ -1,5 +1,6 @@
 """Orchestrator for surrogate physical evaluation, feasibility checks, and benchmarking."""
 
+import inspect
 import json
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -72,6 +73,7 @@ class EvaluationEngine:
         self.profiler = profiler
         self.exporter = exporter
         self.training_analyzer = training_analyzer or TrainingTelemetryAnalyzer()
+        self.last_evaluation_arrays: Optional[Dict[str, Any]] = None
 
     def evaluate(
         self,
@@ -84,6 +86,9 @@ class EvaluationEngine:
         test_npz_path: Optional[Path] = None,
         fem_reference_time_s: float = 120.0,
         training_metrics_path: Optional[Path] = None,
+        eval_cost_metric: str = "all",
+        flops_per_step: Optional[float] = None,
+        steps_per_epoch: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Execute complete scientific benchmark evaluation.
 
@@ -156,7 +161,7 @@ class EvaluationEngine:
             ckpt_path = Path(checkpoint_path)
             if not ckpt_path.exists():
                 raise FileNotFoundError(f"Checkpoint not found at: {ckpt_path}")
-            checkpoint = torch.load(ckpt_path, map_location=device)
+            checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
             torch_module = model.get_torch_module() if isinstance(model, ModelWrapper) else model
             torch_module.load_state_dict(checkpoint["model_state_dict"])
 
@@ -184,6 +189,12 @@ class EvaluationEngine:
             target_norm=targets_dict,
             stats=stats,
         )
+        self.last_evaluation_arrays = {
+            "phys_preds": phys_preds,
+            "phys_targets": phys_targets,
+            "initial_mesh": initial_mesh,
+            "die_contours": die_contours,
+        }
 
         # 6. Compute scientific PDE error metrics (Rel L2, H1, L_inf)
         error_metrics = self.metrics_calc.compute_metrics(
@@ -219,9 +230,25 @@ class EvaluationEngine:
         training_data: Optional[Dict[str, Any]] = None
         if target_metrics_file is not None and self.training_analyzer is not None:
             try:
+                analyzer_params = inspect.signature(
+                    self.training_analyzer.analyze_and_export
+                ).parameters
+                extra_kwargs: Dict[str, Any] = {}
+                if "checkpoint_dir" in analyzer_params:
+                    extra_kwargs["checkpoint_dir"] = (
+                        Path(checkpoint_path).parent
+                        if checkpoint_path is not None
+                        else target_metrics_file.parent
+                    )
+                if "flops_per_step" in analyzer_params and flops_per_step is not None:
+                    extra_kwargs["flops_per_step"] = flops_per_step
+                if "steps_per_epoch" in analyzer_params and steps_per_epoch is not None:
+                    extra_kwargs["steps_per_epoch"] = steps_per_epoch
+
                 training_data = self.training_analyzer.analyze_and_export(
                     metrics_file=target_metrics_file,
                     output_dir=output_dir,
+                    **extra_kwargs,
                 )
             except Exception as e:
                 print(f"[Warning] Failed to analyze training telemetry: {e}")
@@ -229,6 +256,7 @@ class EvaluationEngine:
         # 10. Aggregate complete benchmark record
         evaluation_summary: Dict[str, Any] = {
             "checkpoint": str(checkpoint_path) if checkpoint_path else "in_memory",
+            "eval_cost_metric": eval_cost_metric,
             "physical_metrics": error_metrics,
             "feasibility_metrics": feasibility_metrics,
             "computational_metrics": hardware_metrics,

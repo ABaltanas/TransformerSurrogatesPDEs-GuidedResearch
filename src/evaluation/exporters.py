@@ -33,6 +33,7 @@ class MarkdownReportExporter(ReportExporter):
         feas = summary.get("feasibility_metrics", {})
         comp = summary.get("computational_metrics", {})
         ckpt = summary.get("checkpoint", "Unknown")
+        eval_cost_metric = str(summary.get("eval_cost_metric", "all"))
 
         rel_l2 = phys.get("rel_l2_overall", 0.0) * 100.0
         joint_l2 = phys.get("joint_4channel_rel_l2")
@@ -40,6 +41,9 @@ class MarkdownReportExporter(ReportExporter):
         vol_l2 = phys.get("volume_rel_l2", 0.0) * 100.0
         l_inf = phys.get("l_inf_max_mm", 0.0)
         h1 = phys.get("sobolev_h1_semi_norm", 0.0) * 100.0
+        plt_l2 = phys.get("plt_per_sample_rel_l2")
+        updet_l2 = phys.get("updet_channel_rel_l2")
+        smart_l2 = phys.get("smart_combined_rel_l2")
 
         max_pen = feas.get("max_die_penetration_mm", 0.0)
         mean_pen = feas.get("mean_die_penetration_mm", 0.0)
@@ -47,9 +51,19 @@ class MarkdownReportExporter(ReportExporter):
         feas_pass = "PASS" if feas.get("contact_feasibility_pass", 1.0) == 1.0 else "FAIL"
 
         latency_ms = comp.get("inference_latency_ms_per_sample", 0.0)
+        traj_steps = int(comp.get("trajectory_steps", 20))
+        traj_latency_ms = comp.get(
+            "inference_latency_ms_per_trajectory",
+            latency_ms * traj_steps,
+        )
         vram = comp.get("peak_vram_mb", 0.0)
+        vram_reserved = comp.get("peak_vram_reserved_mb")
         params = int(comp.get("trainable_parameters", 0))
         speedup = comp.get("surrogate_speedup_vs_fem", 0.0)
+        speedup_traj = comp.get(
+            "surrogate_speedup_vs_fem_trajectory",
+            speedup / max(1, traj_steps),
+        )
 
         joint_row = ""
         if joint_l2 is not None:
@@ -57,9 +71,34 @@ class MarkdownReportExporter(ReportExporter):
             joint_assessment = "Excellent" if joint_pct < 1.0 else ("Adequate" if joint_pct < 5.0 else "Moderate")
             joint_row = f"| **Joint 4-Channel Relative L2 Error (Literature)** | **{joint_pct:.2f}%** | < 1.0% | {joint_assessment} |\n"
 
+        cross_paper_rows = ""
+        if any(m is not None for m in (plt_l2, updet_l2, smart_l2)):
+            metric_entries = [
+                ("global_rel_l2", "Unified Global Full-Field Rel-L2 (mm)", phys.get("rel_l2_overall"), "Unified benchmark ranking"),
+                ("joint_4channel", "Joint 4-Channel Rel-L2 [x, y, ux, uy]", joint_l2, "Geo-FNO / Transolver / PLT Fig. 3"),
+                ("plt", "PLT Native Per-Sample Frobenius Rel-L2", plt_l2, "PLT paper metric (physical mm)"),
+                ("updet", "uPDEt Native Channel-Avg Rel-L2 (Eq. 6)", updet_l2, "uPDEt paper Eq. (6) (1/(Cs+Cv))"),
+                ("smart", "SMART Native Combined Rel-L2 (surf + vol)", smart_l2, "SMART native CombinedLoss (dim=-2)"),
+            ]
+            cross_paper_rows += f"\n#### Cross-Paper Test Cost Function Breakdown (Selected: `{eval_cost_metric}`)\n"
+            cross_paper_rows += "| Cost Function | Value | Scope / Paper Reference |\n"
+            cross_paper_rows += "| :--- | :--- | :--- |\n"
+            for code, label, val, ref in metric_entries:
+                if val is None:
+                    continue
+                if eval_cost_metric != "all" and eval_cost_metric != code:
+                    continue
+                marker = " *(selected)*" if eval_cost_metric == code else ""
+                cross_paper_rows += f"| **{label}**{marker} | **{val * 100.0:.3f}%** (`{val:.5f}`) | {ref} |\n"
+
+        vram_reserved_row = ""
+        if vram_reserved is not None:
+            vram_reserved_row = f"| **Peak GPU VRAM Reserved** | **{vram_reserved:.1f} MB** |\n"
+
         content = f"""# Surrogate Benchmark Evaluation Report
 
-**Checkpoint:** `{ckpt}`
+**Checkpoint:** `{ckpt}`  
+**Evaluation Cost Scope:** `{eval_cost_metric}`
 
 ---
 
@@ -71,7 +110,7 @@ class MarkdownReportExporter(ReportExporter):
 | **Volume Interior L2 Error** | **{vol_l2:.2f}%** | < 5.0% | {"Accurate Continuum Flow" if vol_l2 < 5.0 else "Moderate"} |
 | **Maximum Pointwise Error (L_inf)** | **{l_inf:.3f} mm** | Peak displacement: ~6.5 mm | Peak localized deviation |
 | **Sobolev H1 Semi-Norm Error** | **{h1:.2f}%** | < 10.0% | Strain gradient fidelity |
-
+{cross_paper_rows}
 ---
 
 ### 2. Solid Mechanics Feasibility (Die Non-Penetration Constraint)
@@ -86,13 +125,15 @@ class MarkdownReportExporter(ReportExporter):
 ### 3. Computational Performance vs. Numerical Solver (ABAQUS FEM)
 | Hardware / Execution Metric | Evaluated Value |
 | :--- | :--- |
-| **Inference Latency per Sample** | **{latency_ms:.2f} ms** |
-| **Peak GPU VRAM Allocation** | **{vram:.1f} MB** |
-| **Trainable Parameters** | **{params:,}** |
-| **Abaqus FEM Solver Runtime** | ~120.0 seconds / simulation |
-| **Surrogate Speedup Factor** | **{speedup:,.0f}x Faster** |
+| **Inference Latency per Instant (`t*`)** | **{latency_ms:.2f} ms** |
+| **Inference Latency per Full Trajectory ({traj_steps} steps)** | **{traj_latency_ms:.2f} ms** |
+| **Peak GPU VRAM Allocated** | **{vram:.1f} MB** |
+{vram_reserved_row}| **Trainable Parameters** | **{params:,}** |
+| **Abaqus FEM Solver Runtime (Full Trajectory)** | ~120.0 seconds / simulation |
+| **Surrogate Speedup (Single Instant `t*` vs. FEM)** | **{speedup:,.0f}x Faster** |
+| **Surrogate Speedup (Full {traj_steps}-Step Trajectory vs. FEM)** | **{speedup_traj:,.0f}x Faster** |
 """
-        # 4. Training Convergence & Optimization KPIs (if available)
+        # 4. Training Convergence, Compute & Safeguard Audit (if available)
         train_kpis = summary.get("training_kpis")
         if train_kpis:
             tot_epochs = train_kpis.get("total_epochs", "N/A")
@@ -111,6 +152,18 @@ class MarkdownReportExporter(ReportExporter):
             init_lr = train_kpis.get("initial_lr", 0.0)
             final_lr = train_kpis.get("final_lr", 0.0)
             status = train_kpis.get("convergence_status", "Completed")
+            total_hours = float(train_kpis.get("total_train_hours", 0.0))
+            total_flops = float(train_kpis.get("total_cumulative_flops", 0.0))
+            rb_count = int(train_kpis.get("rollback_count", 0))
+            rb_history = train_kpis.get("rollback_history", [])
+
+            compute_rows = ""
+            if total_hours > 0.0:
+                compute_rows += f"| **Pure GPU Training Time** | **{total_hours:.2f} h** | Best at {float(train_kpis.get('best_epoch_train_hours', 0.0)):.2f} h |\n"
+            if total_flops > 0.0:
+                recon_tag = " (reconstructed)" if train_kpis.get("flops_reconstructed") else ""
+                compute_rows += f"| **Total Cumulative FLOPs** | **{total_flops:.3e}**{recon_tag} | Best at {float(train_kpis.get('best_epoch_cumulative_flops', 0.0)):.3e} |\n"
+            compute_rows += f"| **Safeguard Rollbacks** | **{rb_count}** | NaN epochs: {int(train_kpis.get('nan_epoch_count', 0))} |\n"
 
             content += f"""
 ---
@@ -127,20 +180,37 @@ class MarkdownReportExporter(ReportExporter):
 | **Volume Interior Loss (Best)** | Train: **{tr_vol:.4e}** | Val: **{val_vol:.4e}** | Continuum deformation fidelity |
 | **Generalization Gap (Val - Train)** | **{best_gap:+.4e}** | Generalization error spread |
 | **Learning Rate Transition** | **{init_lr:.2e} -> {final_lr:.2e}** | Scheduled annealing |
-| **Convergence Assessment** | **{status}** | Solid mechanics surrogate stability |
+{compute_rows}| **Convergence Assessment** | **{status}** | Solid mechanics surrogate stability |
 """
+            if isinstance(rb_history, list) and rb_history:
+                content += "\n#### Safeguard Rollback Audit\n"
+                content += "| # | Trigger Epoch | Restored Epoch | LR Transition | Reason |\n"
+                content += "| :---: | :---: | :---: | :--- | :--- |\n"
+                for ev in rb_history:
+                    if not isinstance(ev, dict):
+                        continue
+                    content += (
+                        f"| {ev.get('rollback_index', '-')} "
+                        f"| {ev.get('epoch', '-')} "
+                        f"| {ev.get('restored_epoch', '-')} ({ev.get('restore_source', 'best')}) "
+                        f"| `{float(ev.get('old_lr', 0.0)):.2e} -> {float(ev.get('new_lr', 0.0)):.2e}` "
+                        f"| {ev.get('reason', '')} |\n"
+                    )
 
         # 5. Benchmark Visualizations (Contour and KPI Plots)
         artifacts = summary.get("exported_artifacts", {})
         has_training_plot = (output_dir / "training_curves.png").exists() or "training_curves_plot" in artifacts
+        has_compute_plot = (output_dir / "training_compute_curves.png").exists() or "training_compute_curves_plot" in artifacts
         has_contour_plot = (output_dir / "evaluation_contours.png").exists() or "contour_plot" in artifacts
 
         has_trajectory_plot = (output_dir / "evaluation_trajectory_sample00.png").exists() or "trajectory_plot" in artifacts
 
-        if has_training_plot or has_contour_plot or has_trajectory_plot:
+        if has_training_plot or has_compute_plot or has_contour_plot or has_trajectory_plot:
             content += "\n---\n\n### 5. Benchmark Visualizations\n"
             if has_training_plot:
                 content += "\n#### A. Training Convergence Curves & Error per Epoch\n![Training Convergence Curves](training_curves.png)\n"
+            if has_compute_plot:
+                content += "\n#### A2. Compute-Axis Training Dynamics (GPU Hours & FLOPs)\n![Compute-Axis Training Dynamics](training_compute_curves.png)\n"
             if has_contour_plot:
                 content += "\n#### B. Deformed Mesh & Physical Displacement Verification Contours\n![Surrogate Verification Contours](evaluation_contours.png)\n"
             trajectory_panels = sorted(list(output_dir.glob("evaluation_trajectory_*.png")))

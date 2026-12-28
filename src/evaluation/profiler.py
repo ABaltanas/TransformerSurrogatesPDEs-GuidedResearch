@@ -18,11 +18,20 @@ class HardwareProfiler(BenchmarkProfiler):
         Number of warm-up iterations prior to timing.
     timing_runs : int, default=20
         Number of iterations averaged for timing estimation.
+    trajectory_steps : int, default=20
+        Number of discrete time steps in one full reference FEM trajectory
+        (used to compute both single-instant and full-trajectory speedups).
     """
 
-    def __init__(self, warmup_runs: int = 5, timing_runs: int = 20) -> None:
-        self.warmup_runs = warmup_runs
-        self.timing_runs = timing_runs
+    def __init__(
+        self,
+        warmup_runs: int = 5,
+        timing_runs: int = 20,
+        trajectory_steps: int = 20,
+    ) -> None:
+        self.warmup_runs = int(warmup_runs)
+        self.timing_runs = int(timing_runs)
+        self.trajectory_steps = max(1, int(trajectory_steps))
 
     def profile_inference(
         self,
@@ -115,27 +124,37 @@ class HardwareProfiler(BenchmarkProfiler):
                 t1 = time.perf_counter()
                 total_time_s = t1 - t0
 
-        avg_latency_per_sample_s = (total_time_s / (self.timing_runs * batch_size))
+        avg_latency_per_sample_s = total_time_s / (self.timing_runs * batch_size)
         avg_latency_ms = avg_latency_per_sample_s * 1000.0
+        trajectory_latency_s = avg_latency_per_sample_s * float(self.trajectory_steps)
+        trajectory_latency_ms = trajectory_latency_s * 1000.0
 
-        # 3. Peak VRAM
+        # 3. Peak VRAM (allocated & reserved)
         peak_vram_mb = 0.0
+        peak_vram_reserved_mb = 0.0
         if device.type == "cuda":
             peak_vram_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
+            peak_vram_reserved_mb = torch.cuda.max_memory_reserved(device) / (1024 ** 2)
 
         # 4. Parameter counts
         total_params = sum(p.numel() for p in torch_module.parameters())
         trainable_params = sum(p.numel() for p in torch_module.parameters() if p.requires_grad)
 
-        # 5. Speedup factor vs ABAQUS FEM
-        speedup = fem_reference_time_s / max(1e-6, avg_latency_per_sample_s)
+        # 5. Speedup factors vs ABAQUS FEM (single instant t* and full trajectory)
+        speedup_single_instant = fem_reference_time_s / max(1e-6, avg_latency_per_sample_s)
+        speedup_full_trajectory = fem_reference_time_s / max(1e-6, trajectory_latency_s)
 
         return {
             "inference_latency_ms_per_sample": float(avg_latency_ms),
+            "inference_latency_ms_per_trajectory": float(trajectory_latency_ms),
+            "trajectory_steps": float(self.trajectory_steps),
+            "profile_batch_size": float(batch_size),
             "peak_vram_mb": float(peak_vram_mb),
+            "peak_vram_reserved_mb": float(peak_vram_reserved_mb),
             "total_parameters": float(total_params),
             "trainable_parameters": float(trainable_params),
-            "surrogate_speedup_vs_fem": float(speedup),
+            "surrogate_speedup_vs_fem": float(speedup_single_instant),
+            "surrogate_speedup_vs_fem_trajectory": float(speedup_full_trajectory),
         }
 
     def _transfer_to_device(self, batch: Any, device: torch.device) -> Any:
