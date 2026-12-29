@@ -82,6 +82,21 @@ Because this framework grew organically out of my actual day-to-day research nee
 
 ---
 
+## Parametric Sweep Showcase
+
+To illustrate how a full multi-run study is configured declaratively in this framework, the example below sets up a **3-model parametric sweep (`SMART`) on DrivAerML 3D** — varying **2 architectural parameters** (`latent_dim`, `num_blocks`) at matched ~15M capacity while keeping **25 shared parameters** fixed under an **18 h `warmup_cosine` `WallClockBudget` scheduler**, automatic `WallClockKillSwitch`, and `RollbackWeightSafeguard`:
+
+<p align="center">
+  <img src="doc/figures/drivaer_sweep_example.png" alt="Example parametric sweep configuration for 3 SMART models on DrivAerML 3D with an 18h warmup-cosine wall-clock scheduler and KillSwitch" width="100%" />
+  <br />
+  <em>Declarative YAML sweep workflow: shared 18 h <code>WallClockBudget</code> LR profile with <code>WallClockKillSwitch</code> (left) mapped directly to a single reproducible <code>sweep_config.yaml</code> (right).</em>
+</p>
+
+> [!NOTE]
+> This sweep configuration is launched via the YAML runner script (which wires components internally through factories), but training runs can also be instantiated directly in Python via constructors using **Dependency Injection** — see [Programmatic Instantiation (Python API)](#programmatic-instantiation-python-api) below.
+
+---
+
 ## Installation
 
 ### Prerequisites
