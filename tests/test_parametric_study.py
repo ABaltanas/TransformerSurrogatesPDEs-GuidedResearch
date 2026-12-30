@@ -837,6 +837,44 @@ def test_parametric_budget_config_validation_and_cli_forwarding() -> None:
         assert cmd_p[cmd_p.index("--warmup-budget-ratio") + 1] == "0.1"
         assert cmd_p[cmd_p.index("--flops-per-step") + 1] == str(3.0e11)
         assert "--sync-cuda-timing" in cmd_p
+        assert "--max-steps" not in cmd_p
+
+        # 2b. Step-budget forwarding across SMART, uPDEt, and PLT
+        smart_steps_run = {
+            **smart_static,
+            **common_paths,
+            "latent_dim": 128,
+            "num_blocks": 3,
+            "max_steps": 28100,
+            "warmup_budget_ratio": 0.05,
+            "drop_last": True,
+        }
+        cmd_s_steps = build_smart_cmd(smart_steps_run, python_executable="python")
+        assert cmd_s_steps[cmd_s_steps.index("--max-steps") + 1] == "28100"
+        assert cmd_s_steps[cmd_s_steps.index("--warmup-budget-ratio") + 1] == "0.05"
+        assert "--drop-last" in cmd_s_steps
+        assert "--wall-clock-hours" not in cmd_s_steps
+        assert "--max-flops" not in cmd_s_steps
+
+        updet_steps_run = {
+            **updet_static,
+            **common_paths,
+            "batch_size": 16,
+            "max_steps": 28100,
+            "warmup_budget_ratio": 0.05,
+        }
+        cmd_u_steps = build_updet_cmd(updet_steps_run, python_executable="python")
+        assert cmd_u_steps[cmd_u_steps.index("--max-steps") + 1] == "28100"
+
+        plt_steps_run = {
+            **plt_static,
+            **common_paths,
+            "train_query_points": 512,
+            "max_steps": 28100,
+            "warmup_budget_ratio": 0.05,
+        }
+        cmd_p_steps = build_plt_cmd(plt_steps_run, python_executable="python")
+        assert cmd_p_steps[cmd_p_steps.index("--max-steps") + 1] == "28100"
 
         # 3. Legacy configs without budget keys emit zero budget flags
         legacy_plt_cmd = build_plt_cmd(
@@ -846,6 +884,7 @@ def test_parametric_budget_config_validation_and_cli_forwarding() -> None:
         for flag in (
             "--wall-clock-hours",
             "--max-flops",
+            "--max-steps",
             "--warmup-budget-ratio",
             "--sync-cuda-timing",
             "--flops-per-step",
@@ -856,6 +895,18 @@ def test_parametric_budget_config_validation_and_cli_forwarding() -> None:
         with pytest.raises(ValueError, match="Mutually exclusive compute stopping budgets"):
             validate_smart_run_config(
                 {**smart_run, "max_flops": 1e14}
+            )
+        with pytest.raises(ValueError, match="Mutually exclusive compute stopping budgets"):
+            validate_smart_run_config(
+                {**smart_run, "max_steps": 28100}
+            )
+        with pytest.raises(ValueError, match="Mutually exclusive compute stopping budgets"):
+            validate_updet_run_config(
+                {**updet_run, "max_steps": 28100}
+            )
+        with pytest.raises(ValueError, match="max_steps"):
+            validate_plt_run_config(
+                {**plt_steps_run, "max_steps": 0}
             )
         with pytest.raises(ValueError, match="max_flops requires flops_per_step > 0.0"):
             validate_updet_run_config(
