@@ -359,6 +359,63 @@ class CompositeSafeguardPolicy(SafeguardPolicy):
                     child.load_state_dict(child_state)
 
 
+def _record_spike_history_only(
+    policy: SafeguardPolicy,
+    val_loss: Optional[float],
+    train_loss: Optional[float],
+) -> None:
+    """Append healthy finite losses to spike-policy rolling buffers without triggering."""
+    if isinstance(policy, ValSpikeSafeguardPolicy):
+        if val_loss is not None and not math.isnan(val_loss) and not math.isinf(val_loss):
+            policy.history.append(float(val_loss))
+            if len(policy.history) > policy.median_window:
+                policy.history = policy.history[-policy.median_window :]
+    elif isinstance(policy, TrainSpikeSafeguardPolicy):
+        if (
+            train_loss is not None
+            and not math.isnan(train_loss)
+            and not math.isinf(train_loss)
+        ):
+            policy.history.append(float(train_loss))
+            if len(policy.history) > policy.median_window:
+                policy.history = policy.history[-policy.median_window :]
+
+
+def _evaluate_policy_tree(
+    policy: SafeguardPolicy,
+    val_loss: Optional[float],
+    train_loss: Optional[float],
+    best_val_loss: float,
+    epoch: int,
+    suppress_spikes: bool = False,
+) -> Optional[str]:
+    """Evaluate a policy tree, optionally suppressing spike triggers during warmup.
+
+    Numerical divergence policies (e.g., NaN/Inf/explosion) remain active even
+    when ``suppress_spikes`` is True, while spike policies keep recording finite
+    values into their rolling medians so reference statistics stay warm.
+    """
+    if not suppress_spikes:
+        return policy.check_epoch(val_loss, train_loss, best_val_loss, epoch)
+    if isinstance(policy, CompositeSafeguardPolicy):
+        reasons = [
+            _evaluate_policy_tree(
+                child,
+                val_loss,
+                train_loss,
+                best_val_loss,
+                epoch,
+                suppress_spikes=True,
+            )
+            for child in policy.policies
+        ]
+        return policy._combine(reasons)
+    if isinstance(policy, (ValSpikeSafeguardPolicy, TrainSpikeSafeguardPolicy)):
+        _record_spike_history_only(policy, val_loss, train_loss)
+        return None
+    return policy.check_epoch(val_loss, train_loss, best_val_loss, epoch)
+
+
 class RollbackWeightSafeguard:
     """Automatic anti-explosion recovery manager coordinating checkpoint rollback.
 
@@ -388,6 +445,21 @@ class RollbackWeightSafeguard:
     restore_optimizer_state : bool, default=True
         If True, also restores ``optimizer_state_dict`` and ``scaler_state_dict``
         from the checkpoint (wiping corrupted Lion ``exp_avg`` momentum buffers).
+    stop_on_min_lr : bool, default=True
+        If True, raises ``StopIteration`` when the post-rollback LR falls
+        strictly below ``min_lr``. If False, clamps the post-rollback LR at
+        ``min_lr`` and continues training (recommended for fixed wall-clock
+        budget runs).
+    min_train_seconds : float, default=0.0
+        Time-based warmup protection in pure training seconds (>= 0.0). While
+        ``elapsed_train_seconds < min_train_seconds``, spike policies keep
+        recording rolling history without triggering rollbacks; numerical
+        divergence policies remain active at all times.
+    min_steps : int, default=0
+        Step-based warmup protection in effective optimizer steps (>= 0). While
+        ``elapsed_steps < min_steps``, spike policies keep recording rolling
+        history without triggering rollbacks; numerical divergence policies
+        remain active at all times.
     """
 
     def __init__(
@@ -398,6 +470,9 @@ class RollbackWeightSafeguard:
         max_rollbacks: int = 5,
         restore_source: Literal["best", "latest"] = "best",
         restore_optimizer_state: bool = True,
+        stop_on_min_lr: bool = True,
+        min_train_seconds: float = 0.0,
+        min_steps: int = 0,
     ) -> None:
         if not 0.0 < lr_decay_factor < 1.0:
             raise ValueError(
@@ -411,6 +486,20 @@ class RollbackWeightSafeguard:
             raise ValueError(
                 f"restore_source must be 'best' or 'latest', got '{restore_source}'"
             )
+        if not isinstance(stop_on_min_lr, bool):
+            raise ValueError(
+                f"stop_on_min_lr must be a boolean, got {stop_on_min_lr!r}"
+            )
+        min_train_sec_val = float(min_train_seconds)
+        if not math.isfinite(min_train_sec_val) or min_train_sec_val < 0.0:
+            raise ValueError(
+                "min_train_seconds must be finite and >= 0.0, "
+                f"got {min_train_seconds!r}"
+            )
+        if isinstance(min_steps, bool) or not isinstance(min_steps, int) or min_steps < 0:
+            raise ValueError(
+                f"min_steps must be an integer >= 0, got {min_steps!r}"
+            )
 
         self.policy: SafeguardPolicy = policy
         self.lr_decay_factor: float = float(lr_decay_factor)
@@ -418,6 +507,9 @@ class RollbackWeightSafeguard:
         self.max_rollbacks: int = int(max_rollbacks)
         self.restore_source: Literal["best", "latest"] = restore_source
         self.restore_optimizer_state: bool = bool(restore_optimizer_state)
+        self.stop_on_min_lr: bool = stop_on_min_lr
+        self.min_train_seconds: float = min_train_sec_val
+        self.min_steps: int = int(min_steps)
 
         self.rollback_count: int = 0
         self.rollback_history: List[Dict[str, Any]] = []
@@ -432,9 +524,54 @@ class RollbackWeightSafeguard:
         train_loss: Optional[float],
         best_val_loss: float,
         epoch: int,
+        elapsed_train_seconds: Optional[float] = None,
+        elapsed_steps: Optional[int] = None,
     ) -> Optional[str]:
-        """Delegate epoch-level explosion check to ``self.policy``."""
-        return self.policy.check_epoch(val_loss, train_loss, best_val_loss, epoch)
+        """Delegate epoch-level check to ``self.policy`` with optional budget warmup.
+
+        Parameters
+        ----------
+        val_loss : Optional[float]
+            Validation loss for the completed epoch.
+        train_loss : Optional[float]
+            Training loss for the completed epoch.
+        best_val_loss : float
+            Lowest healthy validation loss recorded prior to this epoch.
+        epoch : int
+            1-indexed completed epoch index.
+        elapsed_train_seconds : Optional[float], default=None
+            Accumulated pure training seconds. When provided and strictly less
+            than ``self.min_train_seconds``, spike policies are suppressed while
+            numerical divergence checks stay active.
+        elapsed_steps : Optional[int], default=None
+            Accumulated effective optimizer steps. When provided and strictly
+            less than ``self.min_steps``, spike policies are suppressed while
+            numerical divergence checks stay active.
+
+        Returns
+        -------
+        Optional[str]
+            Diagnostic trigger reason string if rollback is required, else None.
+        """
+        suppress_time_spikes = (
+            elapsed_train_seconds is not None
+            and self.min_train_seconds > 0.0
+            and float(elapsed_train_seconds) < self.min_train_seconds
+        )
+        suppress_step_spikes = (
+            elapsed_steps is not None
+            and self.min_steps > 0
+            and int(elapsed_steps) < self.min_steps
+        )
+        suppress_spikes = suppress_time_spikes or suppress_step_spikes
+        return _evaluate_policy_tree(
+            self.policy,
+            val_loss=val_loss,
+            train_loss=train_loss,
+            best_val_loss=best_val_loss,
+            epoch=epoch,
+            suppress_spikes=suppress_spikes,
+        )
 
     def execute_rollback(
         self,
@@ -510,6 +647,8 @@ class RollbackWeightSafeguard:
             optimizer_controller.restore_optimizer_only(checkpoint, device=device)
 
         new_lr = old_lr * self.lr_decay_factor
+        if not self.stop_on_min_lr and self.min_lr > 0.0:
+            new_lr = max(self.min_lr, new_lr)
         if hasattr(optimizer_controller, "apply_lr_override"):
             optimizer_controller.apply_lr_override(
                 new_lr=new_lr,
@@ -533,7 +672,11 @@ class RollbackWeightSafeguard:
         }
         self.rollback_history.append(event)
 
-        if self.min_lr > 0.0 and new_lr < self.min_lr * (1.0 - 1e-9):
+        if (
+            self.stop_on_min_lr
+            and self.min_lr > 0.0
+            and new_lr < self.min_lr * (1.0 - 1e-9)
+        ):
             raise StopIteration(
                 f"RollbackWeightSafeguard stopping training after rollback #{self.rollback_count} "
                 f"at epoch {epoch}: reduced LR {new_lr:.4e} dropped below min_lr "

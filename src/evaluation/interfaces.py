@@ -87,6 +87,7 @@ class PhysicalMetricsCalculator(ABC):
         pred_phys: Dict[str, np.ndarray],
         target_phys: Dict[str, np.ndarray],
         initial_mesh: np.ndarray,
+        simulation_idx: Optional[np.ndarray] = None,
     ) -> Dict[str, float]:
         """Calculate quantitative physical error metrics between predictions and targets.
 
@@ -98,6 +99,10 @@ class PhysicalMetricsCalculator(ABC):
             Ground-truth simulation targets in physical units.
         initial_mesh : np.ndarray
             Reference undeformed coordinate mesh (coords_initial).
+        simulation_idx : Optional[np.ndarray], default=None
+            Optional per-snapshot simulation trajectory identifier of shape
+            ``(N,)`` or ``(N, 1)`` used by trajectory-grouped metrics such as
+            PLT paper Figure 3 / Table 2 ``full_trajectory_relative_l2``.
 
         Returns
         -------

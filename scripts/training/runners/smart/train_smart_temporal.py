@@ -3,7 +3,7 @@
 Utilizes the modular TrainingEngine architecture and component strategies from src.training:
 - DieDatasetSurfVolBatchLoader for geometry, surface/volume partitioning, and time parameter conditioning
 - SMARTModelWrapper housing the SMART architecture with parameter_channels=1
-- RelativeL2LossEngine for relative Frobenius L2 error minimization
+- SMARTCombinedRelL2LossEngine for SMART's native channel-wise surf+vol relative L2 loss
 - StandardOptimizer managing AdamW and CosineAnnealing scheduling
 - TorchCheckpointHandler for atomic disk persistence
 - CliProgressMonitor and JsonMetricsLogger for real-time progress and telemetry
@@ -29,7 +29,9 @@ if str(PROJECT_ROOT) not in sys.path:
 from scripts.training.runners.cli_helpers import (
     SCHEDULER_CHOICES,
     add_dynamic_scheduler_and_safeguard_args,
+    apply_float32_matmul_precision,
     build_dynamic_trigger_from_args,
+    build_engine_accumulation_kwargs,
     build_engine_budget_kwargs,
     build_kill_switch_from_args,
     build_optimizer_budget_kwargs,
@@ -46,7 +48,7 @@ from src.training import (
     JsonMetricsLogger,
     OptimizerController,
     OptimizerFactory,
-    RelativeL2LossEngine,
+    SMARTCombinedRelL2LossEngine,
     SMARTModelWrapper,
     StandardOptimizer,
     TorchCheckpointHandler,
@@ -300,6 +302,7 @@ def write_parametros_txt(
     lines.append(f"  min_lr:                       {getattr(args, 'min_lr', 1e-6)}")
     lines.append(f"  weight_decay:                 {args.weight_decay}")
     lines.append(f"  scheduler:                    {args.scheduler}")
+    lines.append("  loss_engine:                  SMARTCombinedRelL2LossEngine")
     lines.extend(format_dynamic_and_safeguard_audit_lines(args))
     lines.append(f"  early_stopping_patience:      {args.early_stopping_patience}")
     lines.append(f"  early_stopping_min_delta:     {getattr(args, 'early_stopping_min_delta', 1e-4)}")
@@ -378,6 +381,7 @@ def main() -> None:
     np.random.seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
+    matmul_precision = apply_float32_matmul_precision(args)
 
     device = torch.device(args.device)
     print("=" * 80)
@@ -387,7 +391,15 @@ def main() -> None:
     print(f"Models Save Directory:  {args.models_dir}")
     print(f"Conditioning Params:    parameter_channels={args.parameter_channels} (time t in [0, 1])")
     print(f"Epochs:                 {args.epochs} (Batch Size: {args.batch_size})")
+    if args.gradient_accumulation_steps > 1 or args.drop_last:
+        eff_bs = args.batch_size * args.gradient_accumulation_steps
+        print(
+            f"Effective Batch Size:   {eff_bs} "
+            f"(grad_accum={args.gradient_accumulation_steps}, "
+            f"drop_last={args.drop_last})"
+        )
     print(f"Mixed Precision (AMP):  {args.use_amp}")
+    print(f"FP32 Matmul Precision:  {matmul_precision}")
     print("=" * 80)
 
     # 2. Ingest Normalization Moments
@@ -410,6 +422,7 @@ def main() -> None:
         batch_size=args.batch_size,
         stats=stats,
         num_workers=0,
+        drop_last=args.drop_last,
     )
 
     print(
@@ -442,7 +455,7 @@ def main() -> None:
     print(f"Initialized SMART Model: {total_params:,} parameters (parameter_channels={args.parameter_channels})")
 
     # 5. Build Training Components
-    loss_engine = RelativeL2LossEngine()
+    loss_engine = SMARTCombinedRelL2LossEngine()
 
     scheduler_type = None if args.scheduler == "none" else args.scheduler
     kill_switch = build_kill_switch_from_args(args)
@@ -558,6 +571,7 @@ def main() -> None:
         use_amp=args.use_amp,
         safeguard=safeguard,
         **build_engine_budget_kwargs(args),
+        **build_engine_accumulation_kwargs(args),
     )
     restore_compute_telemetry(engine, resumed_payload)
 

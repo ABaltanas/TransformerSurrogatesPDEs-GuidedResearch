@@ -491,3 +491,352 @@ def test_evaluation_engine_contract_mismatch_fails_fast() -> None:
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
+
+def test_paper_native_metrics_parity_with_loss_engines() -> None:
+    """Verify PLT, uPDEt, and SMART physical test metrics match their Torch loss engines."""
+    from src.training.losses import (
+        PLTPerSampleRelL2LossEngine,
+        SMARTCombinedRelL2LossEngine,
+        UPDEtChannelRelL2LossEngine,
+    )
+
+    rng = np.random.default_rng(7)
+    n, nx, ny = 3, 15, 6
+    x_grid = np.linspace(-50.0, 0.0, nx, dtype=np.float64)
+    y_grid = np.linspace(14.9, -0.1, ny, dtype=np.float64)  # Descending y -> top_idx=0
+    xx, yy = np.meshgrid(x_grid, y_grid, indexing="ij")
+    mesh = np.broadcast_to(np.stack([xx, yy], axis=-1)[None], (n, nx, ny, 2)).copy()
+
+    true_u = rng.normal(loc=1.5, scale=0.4, size=(n, nx, ny, 2))
+    pred_u = true_u + rng.normal(loc=0.0, scale=0.1, size=(n, nx, ny, 2))
+
+    calc = PlasticityMetricsCalculator(eps=1e-8, smart_eps=1e-5)
+    metrics = calc.compute_metrics(
+        pred_phys={"displacements": pred_u},
+        target_phys={"displacements": true_u},
+        initial_mesh=mesh,
+    )
+
+    # Compare directly against Torch LossEngines on identical physical tensors (top_idx=0)
+    pred_t = torch.from_numpy(pred_u)
+    true_t = torch.from_numpy(true_u)
+    surf_pred_t = pred_t[:, :, 0, :]
+    surf_true_t = true_t[:, :, 0, :]
+    vol_pred_t = pred_t[:, :, 1:, :].reshape(n, -1, 2)
+    vol_true_t = true_t[:, :, 1:, :].reshape(n, -1, 2)
+
+    plt_loss, _ = PLTPerSampleRelL2LossEngine(eps=1e-8).compute(
+        {"displacements": pred_t},
+        {"displacements": true_t},
+        None,
+    )
+    updet_loss, _ = UPDEtChannelRelL2LossEngine(eps=1e-8).compute(
+        {"surf_pred": surf_pred_t, "vol_pred": vol_pred_t},
+        {"surf_data": surf_true_t, "vol_data": vol_true_t},
+        None,
+    )
+    smart_loss, _ = SMARTCombinedRelL2LossEngine(eps=1e-5).compute(
+        {"surf_pred": surf_pred_t, "vol_pred": vol_pred_t},
+        {"surf_data": surf_true_t, "vol_data": vol_true_t},
+        None,
+    )
+
+    assert metrics["plt_per_sample_rel_l2"] == pytest.approx(float(plt_loss.item()), rel=1e-6)
+    assert metrics["updet_channel_rel_l2"] == pytest.approx(float(updet_loss.item()), rel=1e-6)
+    assert metrics["smart_combined_rel_l2"] == pytest.approx(float(smart_loss.item()), rel=1e-6)
+
+
+def test_training_telemetry_compute_curves_nan_and_rollback_audit() -> None:
+    """Verify NaN-safe KPIs, post-hoc FLOPs reconstruction, compute plot, and rollback audit."""
+    from src.evaluation.training_history import TrainingTelemetryAnalyzer
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="test_telemetry_compute_"))
+    try:
+        ckpt_dir = temp_dir / "model_run"
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        metrics_file = ckpt_dir / "training_metrics.jsonl"
+
+        records = [
+            {
+                "epoch": 1,
+                "total_epochs": 4,
+                "timestamp": 100.0,
+                "train": {"loss_total": 0.60},
+                "val": {"loss_total": 0.50},
+                "lr": 5e-5,
+                "elapsed_train_seconds": 900.0,
+                "cumulative_flops": 0.0,
+            },
+            {
+                "epoch": 2,
+                "total_epochs": 4,
+                "timestamp": 200.0,
+                "train": {"loss_total": 0.30},
+                "val": {"loss_total": 0.25},
+                "lr": 1e-4,
+                "elapsed_train_seconds": 1800.0,
+                "cumulative_flops": 0.0,
+            },
+            {
+                "epoch": 3,
+                "total_epochs": 4,
+                "timestamp": 300.0,
+                "train": {"loss_total": float("nan")},
+                "val": {"loss_total": float("nan")},
+                "lr": 5e-5,
+                "elapsed_train_seconds": 2700.0,
+                "cumulative_flops": 0.0,
+            },
+            {
+                "epoch": 4,
+                "total_epochs": 4,
+                "timestamp": 400.0,
+                "train": {"loss_total": 0.20},
+                "val": {"loss_total": 0.18},
+                "lr": 2.5e-5,
+                "elapsed_train_seconds": 3600.0,
+                "cumulative_flops": 0.0,
+            },
+        ]
+        with open(metrics_file, "w", encoding="utf-8") as f:
+            for rec in records:
+                f.write(json.dumps(rec) + "\n")
+
+        # Save latest.pt carrying safeguard rollback history
+        latest_payload = {
+            "epoch": 4,
+            "model_state_dict": {},
+            "early_stopped": False,
+            "stop_reason": None,
+            "safeguard_state_dict": {
+                "rollback_count": 1,
+                "rollback_history": [
+                    {
+                        "rollback_index": 1,
+                        "epoch": 3,
+                        "restored_epoch": 2,
+                        "restore_source": "best",
+                        "old_lr": 1e-4,
+                        "new_lr": 5e-5,
+                        "reason": "Mid-epoch numerical divergence: batch loss is nan.",
+                    }
+                ],
+            },
+        }
+        torch.save(latest_payload, ckpt_dir / "latest.pt")
+
+        analyzer = TrainingTelemetryAnalyzer()
+        out_dir = temp_dir / "analysis_out"
+        result = analyzer.analyze_and_export(
+            metrics_file=metrics_file,
+            output_dir=out_dir,
+            checkpoint_dir=ckpt_dir,
+            flops_per_step=1.0e12,
+            steps_per_epoch=562,
+        )
+
+        kpis = result["training_kpis"]
+        assert kpis["best_epoch"] == 4
+        assert kpis["best_val_loss"] == pytest.approx(0.18, abs=1e-6)
+        assert kpis["nan_epoch_count"] == 1
+        assert kpis["total_train_hours"] == pytest.approx(1.0, abs=1e-6)
+        assert kpis["flops_reconstructed"] is True
+        assert kpis["total_cumulative_flops"] == pytest.approx(4 * 562 * 1.0e12, rel=1e-6)
+        assert kpis["rollback_count"] == 1
+        assert len(kpis["rollback_history"]) == 1
+
+        artifacts = result["artifacts"]
+        assert (out_dir / "training_compute_curves.png").exists()
+        assert (out_dir / "rollback_audit.json").exists()
+        assert "training_compute_curves_plot" in artifacts
+
+        csv_header = (out_dir / "training_history.csv").read_text(encoding="utf-8").splitlines()[0]
+        assert "elapsed_train_seconds" in csv_header
+        assert "elapsed_train_hours" in csv_header
+        assert "cumulative_flops" in csv_header
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def test_hardware_profiler_trajectory_speedup_and_reserved_vram() -> None:
+    """Verify HardwareProfiler computes single-instant and full-trajectory speedups."""
+    profiler = HardwareProfiler(warmup_runs=1, timing_runs=2, trajectory_steps=20)
+    model = nn.Linear(8, 4)
+    res = profiler.profile_inference(
+        model=model,
+        sample_batch={"inputs": torch.randn(2, 8)},
+        device=torch.device("cpu"),
+        fem_reference_time_s=120.0,
+    )
+
+    assert res["trajectory_steps"] == 20.0
+    assert res["peak_vram_reserved_mb"] == 0.0
+    assert res["inference_latency_ms_per_trajectory"] == pytest.approx(
+        res["inference_latency_ms_per_sample"] * 20.0,
+        rel=1e-6,
+    )
+    assert res["surrogate_speedup_vs_fem_trajectory"] == pytest.approx(
+        res["surrogate_speedup_vs_fem"] / 20.0,
+        rel=1e-5,
+    )
+
+
+def test_evaluation_engine_loads_checkpoint_with_non_tensor_metadata() -> None:
+    """Verify EvaluationEngine loads checkpoints storing Path/safeguard metadata cleanly."""
+
+    class DummyGridSurrogate(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.scale = nn.Parameter(torch.zeros(1))
+
+        def forward(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+            target = batch["targets"]["displacements"]
+            return {"displacements": torch.zeros_like(target) + self.scale}
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="test_eval_ckpt_load_"))
+    try:
+        model = DummyGridSurrogate()
+        ckpt_path = temp_dir / "best_model.pt"
+        torch.save(
+            {
+                "epoch": 5,
+                "model_state_dict": model.state_dict(),
+                "stop_reason": "WallClockKillSwitch exhausted",
+                "checkpoint_dir": temp_dir,
+                "safeguard_state_dict": {"rollback_count": 0, "rollback_history": []},
+            },
+            ckpt_path,
+        )
+
+        stats_file = temp_dir / "statistical_data.json"
+        stats_file.write_text(
+            json.dumps({"displacements": {"per_channel": {"mean": [0.0, 0.0], "std": [1.0, 1.0]}}}),
+            encoding="utf-8",
+        )
+
+        dataset = MockEvalPlasticityDataset(num_samples=2)
+        loader = StandardBatchLoader(test_samples=dataset, batch_size=2)
+        engine = EvaluationEngine(
+            runner=BatchedInferenceRunner(),
+            denormalizer=StatisticalDenormalizer(),
+            metrics_calc=PlasticityMetricsCalculator(),
+            validator=DiePenetrationValidator(),
+            profiler=HardwareProfiler(warmup_runs=1, timing_runs=1, trajectory_steps=20),
+            exporter=CompositeReportExporter(),
+        )
+
+        summary = engine.evaluate(
+            model=model,
+            checkpoint_path=ckpt_path,
+            batch_loader=loader,
+            stats_path=stats_file,
+            output_dir=temp_dir / "out",
+            device=torch.device("cpu"),
+            eval_cost_metric="updet",
+        )
+
+        assert summary["eval_cost_metric"] == "updet"
+        assert "updet_channel_rel_l2" in summary["physical_metrics"]
+        assert "smart_combined_rel_l2" in summary["physical_metrics"]
+        assert "plt_per_sample_rel_l2" in summary["physical_metrics"]
+        assert engine.last_evaluation_arrays is not None
+
+        md_text = (temp_dir / "out" / "evaluation_summary.md").read_text(encoding="utf-8")
+        assert "Cross-Paper Test Cost Function Breakdown" in md_text
+        assert "uPDEt Native Channel-Avg Rel-L2" in md_text
+        assert "Full 20-Step Trajectory vs. FEM" in md_text
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def test_profile_flops_parametros_parser() -> None:
+    """Verify scripts/profile_flops.py parses PLT/uPDEt/SMART parametros.txt fields."""
+    from scripts.profile_flops import parse_parametros_txt
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="test_param_parser_"))
+    try:
+        param_file = temp_dir / "parametros.txt"
+        param_file.write_text(
+            "\n".join(
+                [
+                    "================================================================================",
+                    "UPDET-KNN SURROGATE MODEL - TEMPORAL TRAINING CONFIGURATION AUDIT",
+                    "  batch_size:                   16",
+                    "  gradient_accumulation_steps:  2",
+                    "  dim:                          [192, 384]",
+                    "  strides:                      [4]",
+                    "  attention_backend:            auto (resolved: sdpa)",
+                    "  train_query_points:           None",
+                    "  rotate:                       True",
+                    "  dropout:                      0.0",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        parsed = parse_parametros_txt(param_file)
+        assert parsed["batch_size"] == 16
+        assert parsed["gradient_accumulation_steps"] == 2
+        assert parsed["dim"] == [192, 384]
+        assert parsed["strides"] == [4]
+        assert parsed["attention_backend"] == "sdpa"
+        assert parsed["train_query_points"] is None
+        assert parsed["rotate"] is True
+        assert parsed["dropout"] == 0.0
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def test_plt_trajectory_4channel_rel_l2_matches_official_plt_metric() -> None:
+    """Verify compute_plt_trajectory_4channel_relative_l2 matches PLT Figure 3 exactly."""
+    import importlib.util
+
+    plt_metrics_path = (
+        Path(__file__).resolve().parents[1]
+        / "external"
+        / "PLT"
+        / "experiments"
+        / "structured_common"
+        / "metrics.py"
+    )
+    spec = importlib.util.spec_from_file_location("plt_official_metrics", plt_metrics_path)
+    assert spec is not None and spec.loader is not None
+    plt_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plt_mod)
+    per_sample_relative_l2 = plt_mod.per_sample_relative_l2
+
+    rng = np.random.default_rng(12345)
+    n_traj, n_steps, nx, ny = 4, 5, 11, 7
+    total_samples = n_traj * n_steps
+
+    coords_init = rng.uniform(-50.0, 15.0, size=(n_traj, 1, nx, ny, 2))
+    coords_init = np.broadcast_to(coords_init, (n_traj, n_steps, nx, ny, 2)).copy()
+    true_u = rng.normal(0.0, 2.5, size=(n_traj, n_steps, nx, ny, 2))
+    # Force t=0 frames to exact zero displacement (must still be included in trajectory norm)
+    true_u[:, 0, :, :, :] = 0.0
+    pred_u = true_u + rng.normal(0.0, 0.05, size=true_u.shape)
+
+    y_true_4ch = np.concatenate([coords_init + true_u, true_u], axis=-1)
+    y_pred_4ch = np.concatenate([coords_init + pred_u, pred_u], axis=-1)
+
+    # Reference official PLT computation over (N_traj, nx*ny, T, 4)
+    y_true_ref = torch.from_numpy(
+        y_true_4ch.reshape(n_traj, n_steps, nx * ny, 4).transpose(0, 2, 1, 3)
+    )
+    y_pred_ref = torch.from_numpy(
+        y_pred_4ch.reshape(n_traj, n_steps, nx * ny, 4).transpose(0, 2, 1, 3)
+    )
+    expected = float(per_sample_relative_l2(y_pred_ref, y_true_ref).mean().item())
+
+    # Interleave trajectories to ensure grouping by simulation_idx is order-independent
+    sim_ids = np.repeat(np.arange(907, 907 + n_traj), n_steps)
+    perm = rng.permutation(total_samples)
+    calc = PlasticityMetricsCalculator(eps=1e-8)
+    actual = calc.compute_plt_trajectory_4channel_relative_l2(
+        pred_u=pred_u.reshape(total_samples, nx, ny, 2)[perm],
+        true_u=true_u.reshape(total_samples, nx, ny, 2)[perm],
+        initial_mesh=coords_init.reshape(total_samples, nx, ny, 2)[perm],
+        simulation_idx=sim_ids[perm],
+    )
+    assert actual == pytest.approx(expected, rel=1e-7, abs=1e-12)
+
+

@@ -24,6 +24,11 @@ from src.training.batch_loaders import (
     StandardBatchLoader,
     SurfVolBatchLoader,
 )
+from src.training.drivaer_loaders import (
+    DrivAerPointSetBatchLoader,
+    DrivAerPoolDataset,
+    DrivAerSurfVolBatchLoader,
+)
 from src.training.budgets import (
     EpochBudget,
     FLOPsBudget,
@@ -55,7 +60,10 @@ from src.training.loggers import (
 from src.training.losses import (
     CompositePhysicsLossEngine,
     MSELossEngine,
+    PLTPerSampleRelL2LossEngine,
     RelativeL2LossEngine,
+    SMARTCombinedRelL2LossEngine,
+    UPDEtChannelRelL2LossEngine,
 )
 from src.training.optimizers import (
     CompositeKillSwitch,
@@ -68,6 +76,7 @@ from src.training.optimizers import (
     OptimizerController,
     OptimizerFactory,
     StandardOptimizer,
+    StepKillSwitch,
     WallClockKillSwitch,
 )
 from src.training.safeguards import (
@@ -127,6 +136,9 @@ __all__ = [
     "SurfVolBatchLoader",
     "DieDatasetSurfVolBatchLoader",
     "DieDatasetPointSetBatchLoader",
+    "DrivAerPoolDataset",
+    "DrivAerSurfVolBatchLoader",
+    "DrivAerPointSetBatchLoader",
     "StandardBatchLoader",
     # Concrete Wrappers
     "PLTModelWrapper",
@@ -134,6 +146,9 @@ __all__ = [
     "UPDEtModelWrapper",
     # Concrete Losses
     "RelativeL2LossEngine",
+    "SMARTCombinedRelL2LossEngine",
+    "UPDEtChannelRelL2LossEngine",
+    "PLTPerSampleRelL2LossEngine",
     "MSELossEngine",
     "CompositePhysicsLossEngine",
     # Optimizer & Strategies
@@ -147,6 +162,7 @@ __all__ = [
     "MinLRKillSwitch",
     "WallClockKillSwitch",
     "FLOPsKillSwitch",
+    "StepKillSwitch",
     "CompositeKillSwitch",
     # Orthogonal Compute Budgets
     "EpochBudget",

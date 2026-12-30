@@ -1,5 +1,6 @@
 """Orchestrator for surrogate physical evaluation, feasibility checks, and benchmarking."""
 
+import inspect
 import json
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -72,6 +73,7 @@ class EvaluationEngine:
         self.profiler = profiler
         self.exporter = exporter
         self.training_analyzer = training_analyzer or TrainingTelemetryAnalyzer()
+        self.last_evaluation_arrays: Optional[Dict[str, Any]] = None
 
     def evaluate(
         self,
@@ -84,6 +86,9 @@ class EvaluationEngine:
         test_npz_path: Optional[Path] = None,
         fem_reference_time_s: float = 120.0,
         training_metrics_path: Optional[Path] = None,
+        eval_cost_metric: str = "all",
+        flops_per_step: Optional[float] = None,
+        steps_per_epoch: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Execute complete scientific benchmark evaluation.
 
@@ -156,7 +161,7 @@ class EvaluationEngine:
             ckpt_path = Path(checkpoint_path)
             if not ckpt_path.exists():
                 raise FileNotFoundError(f"Checkpoint not found at: {ckpt_path}")
-            checkpoint = torch.load(ckpt_path, map_location=device)
+            checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
             torch_module = model.get_torch_module() if isinstance(model, ModelWrapper) else model
             torch_module.load_state_dict(checkpoint["model_state_dict"])
 
@@ -172,8 +177,12 @@ class EvaluationEngine:
         with open(stats_path, "r", encoding="utf-8") as f:
             stats = json.load(f)
 
-        # 4. Extract ground truth arrays
+        # 4. Extract ground truth arrays and optional trajectory IDs
         targets_dict, initial_mesh, die_contours = self._extract_ground_truth(
+            test_loader=test_loader,
+            test_npz_path=test_npz_path,
+        )
+        simulation_idx = self._extract_simulation_idx(
             test_loader=test_loader,
             test_npz_path=test_npz_path,
         )
@@ -184,13 +193,28 @@ class EvaluationEngine:
             target_norm=targets_dict,
             stats=stats,
         )
+        self.last_evaluation_arrays = {
+            "phys_preds": phys_preds,
+            "phys_targets": phys_targets,
+            "initial_mesh": initial_mesh,
+            "die_contours": die_contours,
+        }
 
-        # 6. Compute scientific PDE error metrics (Rel L2, H1, L_inf)
-        error_metrics = self.metrics_calc.compute_metrics(
-            pred_phys=phys_preds,
-            target_phys=phys_targets,
-            initial_mesh=initial_mesh,
-        )
+        # 6. Compute scientific PDE error metrics (Rel L2, H1, L_inf, cross-paper costs)
+        metrics_params = inspect.signature(self.metrics_calc.compute_metrics).parameters
+        if "simulation_idx" in metrics_params:
+            error_metrics = self.metrics_calc.compute_metrics(
+                pred_phys=phys_preds,
+                target_phys=phys_targets,
+                initial_mesh=initial_mesh,
+                simulation_idx=simulation_idx,
+            )
+        else:
+            error_metrics = self.metrics_calc.compute_metrics(
+                pred_phys=phys_preds,
+                target_phys=phys_targets,
+                initial_mesh=initial_mesh,
+            )
 
         # 7. Verify physical mechanics constraints (die non-penetration)
         feasibility_metrics = self.validator.check_constraints(
@@ -219,9 +243,25 @@ class EvaluationEngine:
         training_data: Optional[Dict[str, Any]] = None
         if target_metrics_file is not None and self.training_analyzer is not None:
             try:
+                analyzer_params = inspect.signature(
+                    self.training_analyzer.analyze_and_export
+                ).parameters
+                extra_kwargs: Dict[str, Any] = {}
+                if "checkpoint_dir" in analyzer_params:
+                    extra_kwargs["checkpoint_dir"] = (
+                        Path(checkpoint_path).parent
+                        if checkpoint_path is not None
+                        else target_metrics_file.parent
+                    )
+                if "flops_per_step" in analyzer_params and flops_per_step is not None:
+                    extra_kwargs["flops_per_step"] = flops_per_step
+                if "steps_per_epoch" in analyzer_params and steps_per_epoch is not None:
+                    extra_kwargs["steps_per_epoch"] = steps_per_epoch
+
                 training_data = self.training_analyzer.analyze_and_export(
                     metrics_file=target_metrics_file,
                     output_dir=output_dir,
+                    **extra_kwargs,
                 )
             except Exception as e:
                 print(f"[Warning] Failed to analyze training telemetry: {e}")
@@ -229,6 +269,7 @@ class EvaluationEngine:
         # 10. Aggregate complete benchmark record
         evaluation_summary: Dict[str, Any] = {
             "checkpoint": str(checkpoint_path) if checkpoint_path else "in_memory",
+            "eval_cost_metric": eval_cost_metric,
             "physical_metrics": error_metrics,
             "feasibility_metrics": feasibility_metrics,
             "computational_metrics": hardware_metrics,
@@ -249,6 +290,22 @@ class EvaluationEngine:
 
         return evaluation_summary
 
+
+    def _extract_simulation_idx(
+        self,
+        test_loader: DataLoader,
+        test_npz_path: Optional[Path],
+    ) -> Optional[np.ndarray]:
+        """Extract optional per-snapshot trajectory IDs from test.npz or dataset."""
+        if test_npz_path is not None and Path(test_npz_path).exists():
+            with np.load(test_npz_path) as data:
+                if "simulation_idx" in data:
+                    return np.asarray(data["simulation_idx"]).reshape(-1)
+        dataset = test_loader.dataset
+        sim_idx = getattr(dataset, "simulation_idx", None)
+        if sim_idx is not None:
+            return np.asarray(sim_idx).reshape(-1)
+        return None
 
     def _extract_ground_truth(
         self,

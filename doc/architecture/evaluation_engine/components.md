@@ -27,9 +27,9 @@ from src.evaluation import (
 | :--- | :--- | :--- | :--- | :--- |
 | `InferenceRunner` | [`BatchedInferenceRunner`](../../../src/evaluation/runner.py) | `src.evaluation.runner` | `()` | Executes deterministic batch inference across an unobserved test partition. |
 | `Denormalizer` | [`StatisticalDenormalizer`](../../../src/evaluation/denormalizer.py) | `src.evaluation.denormalizer` | `()` | Restores physical engineering units (millimeters) using training scaling moments. |
-| `PhysicalMetricsCalculator` | [`PlasticityMetricsCalculator`](../../../src/evaluation/metrics.py) | `src.evaluation.metrics` | `(eps=1e-08)` | Calculates quantitative scientific error metrics on physical displacement fields. |
+| `PhysicalMetricsCalculator` | [`PlasticityMetricsCalculator`](../../../src/evaluation/metrics.py) | `src.evaluation.metrics` | `(eps=1e-08, smart_eps=1e-05)` | Calculates quantitative scientific error metrics on physical displacement fields. |
 | `FeasibilityValidator` | [`DiePenetrationValidator`](../../../src/evaluation/validators.py) | `src.evaluation.validators` | `(tolerance_mm=0.05)` | Verifies that predicted workpiece deformation does not penetrate the rigid upper die. |
-| `BenchmarkProfiler` | [`HardwareProfiler`](../../../src/evaluation/profiler.py) | `src.evaluation.profiler` | `(warmup_runs=5, timing_runs=20)` | Profiles inference latency, GPU memory footprint, and numerical acceleration. |
+| `BenchmarkProfiler` | [`HardwareProfiler`](../../../src/evaluation/profiler.py) | `src.evaluation.profiler` | `(warmup_runs=5, timing_runs=20, trajectory_steps=20)` | Profiles inference latency, GPU memory footprint, and numerical acceleration. |
 | `ReportExporter` | [`CompositeReportExporter`](../../../src/evaluation/exporters.py) | `src.evaluation.exporters` | `()` | Combines Markdown and JSON exporters. |
 | `ReportExporter` | [`JsonReportExporter`](../../../src/evaluation/exporters.py) | `src.evaluation.exporters` | `()` | Serializes evaluation results into machine-readable JSON for cross-study aggregation. |
 | `ReportExporter` | [`MarkdownReportExporter`](../../../src/evaluation/exporters.py) | `src.evaluation.exporters` | `()` | Serializes evaluation results into a publication-ready Markdown report table. |

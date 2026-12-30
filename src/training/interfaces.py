@@ -337,7 +337,8 @@ class Budget(ABC):
     Concrete budgets track epochs, optimizer steps, pure training wall-clock
     seconds, cumulative FLOPs, or unbounded execution (``IndefiniteBudget``).
     Budgets are consumed orthogonally by ``LRSchedulerStage`` and reused
-    internally by ``WallClockKillSwitch`` and ``FLOPsKillSwitch``.
+    internally by ``WallClockKillSwitch``, ``FLOPsKillSwitch``, and
+    ``StepKillSwitch``.
     """
 
     @abstractmethod

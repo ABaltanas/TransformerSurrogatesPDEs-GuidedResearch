@@ -7,7 +7,7 @@ precision handling from scripts/training/runners/updet/train_updet_final_step.py
 - DieDatasetSurfVolBatchLoader for geometry, surface/volume partitioning, and time
   parameter conditioning
 - UPDEtModelWrapper housing external/updet/updet.py (PointCloudModel) with cond_dim=1
-- RelativeL2LossEngine for relative Frobenius L2 error minimization
+- UPDEtChannelRelL2LossEngine for uPDEt's native channel-averaged relative L2 loss
 - OptimizerFactory managing AdamW / Lion, LR scheduling, and optional KillSwitch
 - TorchCheckpointHandler for atomic disk persistence, resume, and fine-tuning
 - CliProgressMonitor and JsonMetricsLogger for real-time progress and telemetry
@@ -35,7 +35,9 @@ if str(PROJECT_ROOT) not in sys.path:
 from scripts.training.runners.cli_helpers import (
     SCHEDULER_CHOICES,
     add_dynamic_scheduler_and_safeguard_args,
+    apply_float32_matmul_precision,
     build_dynamic_trigger_from_args,
+    build_engine_accumulation_kwargs,
     build_engine_budget_kwargs,
     build_kill_switch_from_args,
     build_optimizer_budget_kwargs,
@@ -51,9 +53,9 @@ from src.training import (
     DieDatasetSurfVolBatchLoader,
     JsonMetricsLogger,
     OptimizerFactory,
-    RelativeL2LossEngine,
     TorchCheckpointHandler,
     TrainingEngine,
+    UPDEtChannelRelL2LossEngine,
     UPDEtModelWrapper,
 )
 
@@ -386,6 +388,7 @@ def write_parametros_txt(
         f"  min_lr:                       {args.min_lr}",
         f"  weight_decay:                 {args.weight_decay}",
         f"  scheduler:                    {args.scheduler}",
+        "  loss_engine:                  UPDEtChannelRelL2LossEngine",
         *format_dynamic_and_safeguard_audit_lines(args),
         f"  early_stopping_patience:      {args.early_stopping_patience}",
         f"  early_stopping_min_delta:     {getattr(args, 'early_stopping_min_delta', 1e-4)}",
@@ -535,6 +538,7 @@ def main() -> None:
     np.random.seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
+    matmul_precision = apply_float32_matmul_precision(args)
 
     device = torch.device(args.device)
     _validate_runtime_requirements(device, attention_backend=args.attention_backend)
@@ -551,10 +555,18 @@ def main() -> None:
     print(f"Models Save Directory:  {args.models_dir}")
     print(f"Conditioning Params:    cond_dim={args.cond_dim} (time t in [0, 1])")
     print(f"Epochs:                 {args.epochs} (Batch Size: {args.batch_size})")
+    if args.gradient_accumulation_steps > 1 or args.drop_last:
+        eff_bs = args.batch_size * args.gradient_accumulation_steps
+        print(
+            f"Effective Batch Size:   {eff_bs} "
+            f"(grad_accum={args.gradient_accumulation_steps}, "
+            f"drop_last={args.drop_last})"
+        )
     print(
         f"Requested Precision:    {args.precision} | "
         f"Attention Backend: {args.attention_backend} (Engine AMP: False)"
     )
+    print(f"FP32 Matmul Precision:  {matmul_precision}")
     print("=" * 80)
 
     # 2. Ingest Normalization Moments
@@ -574,6 +586,7 @@ def main() -> None:
         batch_size=args.batch_size,
         stats=stats,
         num_workers=0,
+        drop_last=args.drop_last,
     )
 
     print(
@@ -621,7 +634,7 @@ def main() -> None:
     )
 
     # 5. Build Training Components & Handle Fine-Tuning / Resume
-    loss_engine = RelativeL2LossEngine()
+    loss_engine = UPDEtChannelRelL2LossEngine()
     scheduler_type = None if args.scheduler == "none" else args.scheduler
     kill_switch = build_kill_switch_from_args(args)
     dynamic_trigger = build_dynamic_trigger_from_args(args)
@@ -736,6 +749,7 @@ def main() -> None:
         use_amp=False,
         safeguard=safeguard,
         **build_engine_budget_kwargs(args),
+        **build_engine_accumulation_kwargs(args),
     )
     restore_compute_telemetry(engine, resumed_payload)
 

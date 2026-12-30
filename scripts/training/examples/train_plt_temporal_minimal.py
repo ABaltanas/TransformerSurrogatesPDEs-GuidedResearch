@@ -23,7 +23,7 @@ from src.training import (
     DieDatasetPointSetBatchLoader,
     OptimizerFactory,
     PLTModelWrapper,
-    RelativeL2LossEngine,
+    PLTPerSampleRelL2LossEngine,
     TorchCheckpointHandler,
     TrainingEngine,
 )
@@ -111,7 +111,7 @@ def main() -> None:
     torch_module = model_wrapper.get_torch_module()
 
     # 4. Instantiate loss, optimizer, checkpointer, and logger
-    loss_engine = RelativeL2LossEngine()
+    loss_engine = PLTPerSampleRelL2LossEngine()
     optimizer = OptimizerFactory.create(
         optimizer_type="adamw",
         model_parameters=torch_module.parameters(),

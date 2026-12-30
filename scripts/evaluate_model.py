@@ -42,6 +42,7 @@ from src.evaluation import (
     PlasticityMetricsCalculator,
     StatisticalDenormalizer,
 )
+from src.evaluation.metrics import SUPPORTED_EVAL_COST_METRICS
 from src.training.batch_loaders import (
     DieDatasetPointSetBatchLoader,
     DieDatasetSurfVolBatchLoader,
@@ -500,6 +501,41 @@ def parse_args() -> argparse.Namespace:
         help="Number of timed iterations for latency profiling.",
     )
     parser.add_argument(
+        "--trajectory_steps",
+        type=int,
+        default=20,
+        help="Discrete time steps per full ABAQUS trajectory for trajectory-level speedup.",
+    )
+    parser.add_argument(
+        "--eval_cost_metric",
+        type=str,
+        default="all",
+        choices=list(SUPPORTED_EVAL_COST_METRICS),
+        help=(
+            "Cross-paper evaluation cost function to report/highlight in summaries: "
+            "'all' (default, shows unified global + PLT/PLT-Fig3/uPDEt/SMART metrics), "
+            "'global_rel_l2', 'joint_4channel', 'plt', 'plt_traj_4channel', 'updet', or 'smart'."
+        ),
+    )
+    parser.add_argument(
+        "--flops_per_step",
+        type=float,
+        default=None,
+        help=(
+            "Optional post-hoc FLOPs per effective training optimizer step used to "
+            "reconstruct cumulative_flops if training_metrics.jsonl recorded 0.0."
+        ),
+    )
+    parser.add_argument(
+        "--steps_per_epoch",
+        type=int,
+        default=562,
+        help=(
+            "Effective optimizer steps per epoch paired with --flops_per_step "
+            "(default: 562 for 18,000 train samples with BS_eff=32 and drop_last=True)."
+        ),
+    )
+    parser.add_argument(
         "--no_plots",
         action="store_true",
         help="Disable contour visualization plot generation.",
@@ -515,6 +551,16 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=None,
         help="Conditioning parameter channels (auto-detected from test partition if None).",
+    )
+    parser.add_argument(
+        "--surface_y_index",
+        type=int,
+        default=0,
+        choices=[0, -1],
+        help=(
+            "Axis-2 index of the top contacting surface for SurfVolBatchLoader "
+            "(0 for descending-y ds_plasticity_*, -1 for legacy checkpoints)."
+        ),
     )
     # uPDEt-KNN Architecture hyperparameters (used when --model_name is uPDEt)
     parser.add_argument(
@@ -757,6 +803,7 @@ def build_batch_loader(
         test_samples=test_dataset,
         batch_size=args.batch_size,
         stats=stats,
+        surface_y_index=args.surface_y_index,
         num_workers=0,
     )
 
@@ -948,6 +995,7 @@ def main() -> None:
         profiler=HardwareProfiler(
             warmup_runs=args.warmup_runs,
             timing_runs=args.timing_runs,
+            trajectory_steps=args.trajectory_steps,
         ),
         exporter=CompositeReportExporter(),
     )
@@ -970,27 +1018,36 @@ def main() -> None:
         test_npz_path=test_npz_path,
         fem_reference_time_s=args.fem_reference_time_s,
         training_metrics_path=training_metrics_path,
+        eval_cost_metric=args.eval_cost_metric,
+        flops_per_step=args.flops_per_step,
+        steps_per_epoch=args.steps_per_epoch,
     )
 
-    # 8. Generate Visual Contour Comparisons
+    # 8. Generate Visual Contour Comparisons (reuse predictions from engine.evaluate)
     if not args.no_plots:
         print("Generating displacement contour comparison plots...")
         test_npz_data = np.load(test_npz_path)
-        raw_predictions = engine.runner.predict(
-            model_wrapper,
-            test_loader,
-            device,
-            batch_loader=batch_loader,
-        )
-        targets_dict, initial_mesh, die_contours = engine._extract_ground_truth(
-            test_loader=test_loader,
-            test_npz_path=test_npz_path,
-        )
-        phys_preds, phys_targets = engine.denormalizer.denormalize(
-            pred_norm=raw_predictions,
-            target_norm=targets_dict,
-            stats=stats,
-        )
+        if engine.last_evaluation_arrays is not None:
+            phys_preds = engine.last_evaluation_arrays["phys_preds"]
+            phys_targets = engine.last_evaluation_arrays["phys_targets"]
+            initial_mesh = engine.last_evaluation_arrays["initial_mesh"]
+            die_contours = engine.last_evaluation_arrays["die_contours"]
+        else:
+            raw_predictions = engine.runner.predict(
+                model_wrapper,
+                test_loader,
+                device,
+                batch_loader=batch_loader,
+            )
+            targets_dict, initial_mesh, die_contours = engine._extract_ground_truth(
+                test_loader=test_loader,
+                test_npz_path=test_npz_path,
+            )
+            phys_preds, phys_targets = engine.denormalizer.denormalize(
+                pred_norm=raw_predictions,
+                target_norm=targets_dict,
+                stats=stats,
+            )
         # Detect if dataset is temporal
         is_temporal = "time_step_idx" in test_npz_data
         if is_temporal:
@@ -1118,20 +1175,45 @@ def main() -> None:
         print(f"Final Train / Val Loss:   {train_kpis['final_train_loss']:.4e} / {train_kpis['final_val_loss']:.4e}")
         print(f"Generalization Gap:       {train_kpis['generalization_gap_best']:+.4e}")
         print(f"Learning Rate Transition: {train_kpis['initial_lr']:.2e} -> {train_kpis['final_lr']:.2e}")
+        if float(train_kpis.get("total_train_hours", 0.0)) > 0.0:
+            print(f"Pure GPU Training Time:   {train_kpis['total_train_hours']:.2f} h")
+        if float(train_kpis.get("total_cumulative_flops", 0.0)) > 0.0:
+            print(f"Total Cumulative FLOPs:   {train_kpis['total_cumulative_flops']:.3e}")
+        print(f"Safeguard Rollbacks:      {int(train_kpis.get('rollback_count', 0))}")
         print(f"Convergence Assessment:   {train_kpis['convergence_status']}")
 
     print("\n" + "=" * 80)
-    print("SCIENTIFIC BENCHMARK SUMMARY")
+    print(f"SCIENTIFIC BENCHMARK SUMMARY (Cost Scope: {args.eval_cost_metric})")
     print("=" * 80)
-    print(f"Overall Rel L2 Error:     {phys['rel_l2_overall'] * 100.0:.2f}%")
-    print(f"Surface Contact L2 Error: {phys['surface_rel_l2'] * 100.0:.2f}%")
-    print(f"Volume Interior L2 Error: {phys['volume_rel_l2'] * 100.0:.2f}%")
+    print(f"Overall Rel L2 Error:     {phys['rel_l2_overall'] * 100.0:.3f}%")
+    if "joint_4channel_rel_l2" in phys:
+        print(f"Joint 4-Ch Rel L2 Error:  {phys['joint_4channel_rel_l2'] * 100.0:.3f}%")
+    if "plt_per_sample_rel_l2" in phys:
+        print(f"PLT Native Rel L2:        {phys['plt_per_sample_rel_l2'] * 100.0:.3f}%")
+    if "plt_traj_4channel_rel_l2" in phys:
+        print(
+            f"PLT Fig.3 4-Ch Traj L2:   {phys['plt_traj_4channel_rel_l2'] * 100.0:.4f}% "
+            f"({phys['plt_traj_4channel_rel_l2']:.6f})"
+        )
+    if "updet_channel_rel_l2" in phys:
+        print(f"uPDEt Native Rel L2:      {phys['updet_channel_rel_l2'] * 100.0:.3f}%")
+    if "smart_combined_rel_l2" in phys:
+        print(f"SMART Native Rel L2:      {phys['smart_combined_rel_l2'] * 100.0:.3f}%")
+    print(f"Surface Contact L2 Error: {phys['surface_rel_l2'] * 100.0:.3f}%")
+    print(f"Volume Interior L2 Error: {phys['volume_rel_l2'] * 100.0:.3f}%")
     print(f"Max Pointwise Error:      {phys['l_inf_max_mm']:.4f} mm")
     print(f"Sobolev H1 Semi-Norm:     {phys['sobolev_h1_semi_norm'] * 100.0:.2f}%")
     print(f"Max Die Penetration:      {feas['max_die_penetration_mm']:.4f} mm [{pass_str}]")
     print(f"Violation Rate:           {feas['penetration_violation_rate_pct']:.1f}%")
-    print(f"Inference Latency:        {comp['inference_latency_ms_per_sample']:.2f} ms / sample")
-    print(f"Surrogate Speedup vs FEM: {comp['surrogate_speedup_vs_fem']:,.0f}x Faster")
+    print(
+        f"Inference Latency (1 t*): {comp['inference_latency_ms_per_sample']:.2f} ms "
+        f"(Full {int(comp.get('trajectory_steps', 20))}-step traj: "
+        f"{comp.get('inference_latency_ms_per_trajectory', 0.0):.2f} ms)"
+    )
+    print(
+        f"Speedup vs FEM (1 t*):    {comp['surrogate_speedup_vs_fem']:,.0f}x Faster "
+        f"(Full traj: {comp.get('surrogate_speedup_vs_fem_trajectory', 0.0):,.0f}x)"
+    )
     print(f"Artifacts Saved To:       {output_dir}")
     print("=" * 80)
 

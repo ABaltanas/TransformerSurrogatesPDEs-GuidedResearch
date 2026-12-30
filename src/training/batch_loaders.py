@@ -195,12 +195,22 @@ class DieDatasetSurfVolBatchLoader(SurfVolBatchLoader):
         Number of physical displacement channels extracted along the top
         contacting surface boundary (``1`` for ``u_y`` only, or ``2`` for
         ``(u_x, u_y)``).
+    surface_y_index : int, default=0
+        Axis-2 index corresponding to the top contacting surface boundary.
+        Defaults to ``0`` (matching the descending y-coordinate ordering of
+        ``ds_plasticity_*``). Pass ``-1`` only when evaluating legacy
+        checkpoints trained with the old bottom-index slice.
     num_workers : int, default=0
         Number of worker subprocesses used by PyTorch DataLoader.
     pin_memory : bool, default=False
         If True, DataLoader pins CPU memory for faster GPU transfer.
     drop_last : bool, default=False
         If True, drop the last incomplete batch in the training loader.
+
+    Raises
+    ------
+    ValueError
+        If ``surface_y_index`` is not ``0`` or ``-1``.
     """
 
     def __init__(
@@ -213,10 +223,15 @@ class DieDatasetSurfVolBatchLoader(SurfVolBatchLoader):
         min_pos: Optional[Sequence[float]] = None,
         max_pos: Optional[Sequence[float]] = None,
         surface_channels: int = 2,
+        surface_y_index: int = 0,
         num_workers: int = 0,
         pin_memory: bool = False,
         drop_last: bool = False,
     ) -> None:
+        if isinstance(surface_y_index, bool) or int(surface_y_index) not in (0, -1):
+            raise ValueError(
+                f"surface_y_index must be 0 or -1, got {surface_y_index!r}."
+            )
         self._stats: Optional[Dict[str, Any]] = stats
         self._min_pos: np.ndarray = np.array(
             min_pos if min_pos is not None else [-50.0, 0.0],
@@ -228,6 +243,7 @@ class DieDatasetSurfVolBatchLoader(SurfVolBatchLoader):
         )
         self._pos_span: np.ndarray = self._max_pos - self._min_pos
         self._surface_channels: int = int(surface_channels)
+        self._surface_y_index: int = int(surface_y_index)
 
         super().__init__(
             train_samples=train_samples,
@@ -246,8 +262,9 @@ class DieDatasetSurfVolBatchLoader(SurfVolBatchLoader):
         """Stack, normalize, and partition forging samples into surface/volume arrays.
 
         Normalizes the full spatial coordinate and displacement arrays first,
-        then slices the top contacting boundary (``y = -1``, 101 nodes) and
-        interior continuum volume (``y < -1``, flattened to 3030 nodes).
+        then slices the top contacting boundary (``self._surface_y_index``:
+        ``0`` by default for descending y-coordinates, or ``-1`` for legacy
+        checkpoints) and the remaining interior continuum volume nodes.
 
         Parameters
         ----------
@@ -300,27 +317,40 @@ class DieDatasetSurfVolBatchLoader(SurfVolBatchLoader):
             std_displacements = stacked_displacement
 
         # 4. Partition normalized coordinates and standardized targets into surf/vol
-        # Surface partition: top boundary nodes (y = -1), shape (B, 101, 2)
-        norm_surface_coordinates = norm_coordinates[:, :, -1, :]
-        # Volume partition: interior continuum nodes (y < -1), shape (B, 3030, 2)
-        norm_volume_coordinates = norm_coordinates[:, :, :-1, :].reshape(
-            batch_size,
-            -1,
-            2,
-        )
-
-        if self._surface_channels == 1:
-            # Vertical displacement u_y only along contacting boundary: (B, 101, 1)
-            std_surface_displacement = std_displacements[:, :, -1, 1:2]
+        if self._surface_y_index == 0:
+            # Top contacting boundary nodes (y_idx = 0 in descending-y ds_plasticity_*)
+            norm_surface_coordinates = norm_coordinates[:, :, 0, :]
+            norm_volume_coordinates = norm_coordinates[:, :, 1:, :].reshape(
+                batch_size,
+                -1,
+                2,
+            )
+            if self._surface_channels == 1:
+                std_surface_displacement = std_displacements[:, :, 0, 1:2]
+            else:
+                std_surface_displacement = std_displacements[:, :, 0, :]
+            std_volume_displacement = std_displacements[:, :, 1:, :].reshape(
+                batch_size,
+                -1,
+                2,
+            )
         else:
-            # Full displacement vector (u_x, u_y) along contacting boundary: (B, 101, 2)
-            std_surface_displacement = std_displacements[:, :, -1, :]
-
-        std_volume_displacement = std_displacements[:, :, :-1, :].reshape(
-            batch_size,
-            -1,
-            2,
-        )
+            # Legacy slice (y_idx = -1) retained solely for older checkpoints
+            norm_surface_coordinates = norm_coordinates[:, :, -1, :]
+            norm_volume_coordinates = norm_coordinates[:, :, :-1, :].reshape(
+                batch_size,
+                -1,
+                2,
+            )
+            if self._surface_channels == 1:
+                std_surface_displacement = std_displacements[:, :, -1, 1:2]
+            else:
+                std_surface_displacement = std_displacements[:, :, -1, :]
+            std_volume_displacement = std_displacements[:, :, :-1, :].reshape(
+                batch_size,
+                -1,
+                2,
+            )
 
         extracted: Dict[str, np.ndarray] = {
             "geo": norm_die_boundary,
@@ -414,7 +444,16 @@ class DieDatasetSurfVolBatchLoader(SurfVolBatchLoader):
         else:
             surf_mesh = surf_pred[:, :, :2].unsqueeze(2)
 
-        full_u = torch.cat([vol_mesh[:, :, :, :2], surf_mesh[:, :, :, :2]], dim=2)
+        if self._surface_y_index == 0:
+            full_u = torch.cat(
+                [surf_mesh[:, :, :, :2], vol_mesh[:, :, :, :2]],
+                dim=2,
+            )
+        else:
+            full_u = torch.cat(
+                [vol_mesh[:, :, :, :2], surf_mesh[:, :, :, :2]],
+                dim=2,
+            )
         return {"displacements": full_u}
 
 

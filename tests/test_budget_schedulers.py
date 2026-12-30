@@ -37,6 +37,7 @@ from src.training.optimizers import (
     NaNOrDivergenceKillSwitch,
     OptimizerController,
     OptimizerFactory,
+    StepKillSwitch,
     WallClockKillSwitch,
 )
 from src.training.safeguards import RollbackWeightSafeguard
@@ -901,4 +902,135 @@ def test_compute_telemetry_monotonic_across_safeguard_rollback() -> None:
             pytest.approx(180.0),
         ]
         assert time_series[0] < time_series[1] < time_series[2]
+
+
+def test_step_kill_switch_scheduler_engine_and_grad_accum() -> None:
+    """StepKillSwitch drives step-granular warmup_cosine, stops at budget, and resumes."""
+    # 1. Validation rejects booleans, non-integers, and non-positive values
+    with pytest.raises(ValueError, match="max_steps"):
+        StepKillSwitch(max_steps=0)
+    with pytest.raises(ValueError, match="max_steps"):
+        StepKillSwitch(max_steps=-5)
+    with pytest.raises(ValueError, match="max_steps"):
+        StepKillSwitch(max_steps=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_steps"):
+        StepKillSwitch(max_steps=10.5)  # type: ignore[arg-type]
+
+    # 2. Exact warmup + cosine budget partitioning and multiple-budget rejection
+    model = nn.Linear(4, 2)
+    ks_step = StepKillSwitch(max_steps=20)
+    ctrl = OptimizerFactory.create(
+        optimizer_type="lion",
+        model_parameters=model.parameters(),
+        lr=1e-4,
+        min_lr=1e-6,
+        scheduler_type="warmup_cosine",
+        epochs=10000,
+        kill_switch=ks_step,
+        warmup_budget_ratio=0.1,
+    )
+    assert ctrl.scheduler is not None
+    assert len(ctrl.scheduler.stages) == 2
+    assert isinstance(ctrl.scheduler.stages[0].budget, StepBudget)
+    assert isinstance(ctrl.scheduler.stages[1].budget, StepBudget)
+    assert ctrl.scheduler.stages[0].budget.max_steps == 2
+    assert ctrl.scheduler.stages[1].budget.max_steps == 18
+    assert ctrl.get_learning_rate() == pytest.approx(1e-5)
+
+    # Step through warmup (2 steps) and cosine (18 steps) -> exact min_lr at step 20
+    for _ in range(2):
+        ctrl.record_step_budget()
+    assert ctrl.get_learning_rate() == pytest.approx(1e-4)
+    assert ctrl.scheduler.active_stage_idx == 1
+
+    for _ in range(18):
+        ctrl.record_step_budget()
+    assert ctrl.get_learning_rate() == pytest.approx(1e-6)
+    assert ks_step.elapsed_steps() == 20
+    with pytest.raises(StopIteration, match="StepKillSwitch triggered"):
+        ctrl.epoch_step(0.5)
+
+    # Conflicting budget kill switches in CompositeKillSwitch are rejected
+    with pytest.raises(ValueError, match="Multiple budget kill switches"):
+        OptimizerFactory.create_adamw(
+            model.parameters(),
+            lr=1e-4,
+            scheduler_type="cosine",
+            kill_switch=CompositeKillSwitch(
+                [StepKillSwitch(max_steps=10), WallClockKillSwitch(max_train_seconds=60.0)]
+            ),
+        )
+
+    # 3. End-to-end TrainingEngine with gradient_accumulation_steps=2 (2 effective steps/epoch)
+    torch.manual_seed(0)
+    samples = [{"x": torch.randn(4), "y": torch.randn(2)} for _ in range(8)]
+    loader = _DummyLoader(train_samples=samples, val_samples=samples, batch_size=2)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        run_dir = Path(tmpdir) / "step_budget_accum"
+        wrapper = _DummyWrapper()
+        ks_accum = StepKillSwitch(max_steps=6)
+        ctrl_accum = OptimizerFactory.create_adamw(
+            model_parameters=wrapper.get_torch_module().parameters(),
+            lr=1e-4,
+            min_lr=1e-6,
+            scheduler_type="warmup_cosine",
+            epochs=100,
+            kill_switch=ks_accum,
+            warmup_budget_ratio=0.17,  # round(6 * 0.17) = 1 warmup + 5 cosine = 6
+        )
+        assert ctrl_accum.scheduler is not None
+        assert ctrl_accum.scheduler.stages[0].budget.max_steps == 1
+        assert ctrl_accum.scheduler.stages[1].budget.max_steps == 5
+
+        checkpointer = TorchCheckpointHandler(checkpoint_dir=run_dir)
+        engine = TrainingEngine(
+            model_wrapper=wrapper,
+            batch_loader=loader,
+            loss_engine=_DummyLoss(),
+            optimizer=ctrl_accum,
+            checkpointer=checkpointer,
+            logger=JsonMetricsLogger(log_file=run_dir / "training_metrics.jsonl"),
+            gradient_accumulation_steps=2,
+        )
+        summary = engine.train(epochs=10, device=torch.device("cpu"))
+        assert summary.get("early_stopped") is True
+        assert summary["stopped_epoch"] == 3
+        assert summary["elapsed_steps"] == 6
+        assert ks_accum.elapsed_steps() == 6
+        assert ctrl_accum.get_learning_rate() == pytest.approx(1e-6)
+
+        # Checkpoint persists elapsed_steps and kill_switch_state_dict cleanly
+        latest_ckpt = torch.load(
+            run_dir / "latest.pt",
+            map_location="cpu",
+            weights_only=False,
+        )
+        assert latest_ckpt["elapsed_steps"] == 6
+        ks_restored = StepKillSwitch(max_steps=1)
+        ks_restored.load_state_dict(latest_ckpt["kill_switch_state_dict"])
+        assert ks_restored.max_steps == 6
+        assert ks_restored.elapsed_steps() == 6
+
+        # load_compute_telemetry validates and restores elapsed_steps
+        engine_resume = TrainingEngine(
+            model_wrapper=_DummyWrapper(),
+            batch_loader=loader,
+            loss_engine=_DummyLoss(),
+            optimizer=OptimizerFactory.create_adamw(
+                _DummyWrapper().get_torch_module().parameters(),
+                lr=1e-4,
+                scheduler_type="constant",
+                epochs=10,
+            ),
+            checkpointer=TorchCheckpointHandler(checkpoint_dir=run_dir),
+            logger=JsonMetricsLogger(log_file=run_dir / "resume_metrics.jsonl"),
+        )
+        with pytest.raises(ValueError, match="elapsed_steps"):
+            engine_resume.load_compute_telemetry({"elapsed_steps": -1})
+        with pytest.raises(ValueError, match="elapsed_steps"):
+            engine_resume.load_compute_telemetry({"elapsed_steps": True})
+        engine_resume.load_compute_telemetry(latest_ckpt)
+        assert engine_resume.elapsed_steps == 6
+
 

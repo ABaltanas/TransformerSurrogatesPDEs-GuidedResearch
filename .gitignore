@@ -18,9 +18,8 @@
 *.ckpt
 *.safetensors
 
-# Reference literature PDFs (copyrighted; linked via arXiv/DOI in docs)
-/doc/papers/*.pdf
-/doc/studies/*.pdf
+# Reference literature and local PDFs (copyrighted / generated; linked via arXiv/DOI in docs)
+*.pdf
 
 # Third-party reference repositories
 # (Uncomment / keep ignored if manually cloned; comment out if using git submodule)
@@ -77,8 +76,9 @@ htmlcov/
 # Local refactoring & implementation planning drafts
 /doc/architecture/planningImplementations/
 
-# Machine-specific agent skills (contains local IPs/SSH paths)
+# Machine-specific agent skills (contains local IPs/SSH paths or local setups)
 /.agents/skills/syncResultsFolder/
+/.agents/skills/telegram-notify/
 
 # Ad-hoc local sweep YAML configs (keep tracked config/sweep_config.yaml templates)
 /scripts/training/**/*.yaml
