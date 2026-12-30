@@ -11,6 +11,7 @@ from src.training.budgets import (
     EpochBudget,
     FLOPsBudget,
     IndefiniteBudget,
+    StepBudget,
     WallClockBudget,
 )
 from src.training.interfaces import Budget, KillSwitch, LRReductionTrigger, Optimizer
@@ -592,6 +593,67 @@ class FLOPsKillSwitch(KillSwitch):
             self.flops_per_step = self._budget.flops_per_step
 
 
+class StepKillSwitch(KillSwitch):
+    """Stopping strategy halting training at epoch end after an optimizer-step budget.
+
+    Internally composes a ``StepBudget`` so step counting and checkpoint
+    serialization reuse the exact same logic as staged schedulers.
+
+    Parameters
+    ----------
+    max_steps : int
+        Maximum effective optimizer steps allowed (must be an integer >= 1).
+
+    Raises
+    ------
+    ValueError
+        If ``max_steps`` is a boolean or not an integer >= 1.
+    """
+
+    def __init__(self, max_steps: int) -> None:
+        if isinstance(max_steps, bool) or not isinstance(max_steps, int):
+            raise ValueError(
+                f"max_steps must be an integer >= 1, got {max_steps!r}"
+            )
+        self._budget: StepBudget = StepBudget(max_steps=max_steps)
+        self.max_steps: int = self._budget.max_steps
+
+    def record_step(self, train_seconds: float = 0.0, flops: float = 0.0) -> None:
+        """Increment the completed effective optimizer step counter by one."""
+        self._budget.record_step(train_seconds=train_seconds, flops=flops)
+
+    def elapsed_steps(self) -> int:
+        """Return total accumulated effective optimizer steps."""
+        return self._budget.elapsed_steps
+
+    def check_step(self, loss_val: float, grad_norm: float) -> bool:
+        """Step check: step-budget stopping triggers cleanly at epoch boundaries."""
+        del loss_val, grad_norm
+        return False
+
+    def check_epoch(self, metric_val: Optional[float]) -> bool:
+        """Raise ``StopIteration`` when elapsed optimizer steps reach budget."""
+        del metric_val
+        if self._budget.is_exhausted():
+            raise StopIteration(
+                "StepKillSwitch triggered: elapsed optimizer steps "
+                f"{self._budget.elapsed_steps} reached budget "
+                f"{self.max_steps}."
+            )
+        return False
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return serializable internal budget state."""
+        return {"budget": self._budget.state_dict()}
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        """Restore internal budget state from a checkpoint payload."""
+        budget_state = state.get("budget")
+        if isinstance(budget_state, dict):
+            self._budget.load_state_dict(budget_state)
+            self.max_steps = self._budget.max_steps
+
+
 class CompositeKillSwitch(KillSwitch):
     """Composite safety strategy evaluating multiple KillSwitch strategies sequentially.
 
@@ -655,10 +717,13 @@ def _contains_min_lr_kill_switch(kill_switch: Optional[KillSwitch]) -> bool:
 def _collect_budget_kill_switches(
     kill_switch: Optional[KillSwitch],
 ) -> List[KillSwitch]:
-    """Recursively collect ``WallClockKillSwitch`` and ``FLOPsKillSwitch`` instances."""
+    """Recursively collect ``WallClockKillSwitch``, ``FLOPsKillSwitch``, and ``StepKillSwitch`` instances."""
     if kill_switch is None:
         return []
-    if isinstance(kill_switch, (WallClockKillSwitch, FLOPsKillSwitch)):
+    if isinstance(
+        kill_switch,
+        (WallClockKillSwitch, FLOPsKillSwitch, StepKillSwitch),
+    ):
         return [kill_switch]
     if isinstance(kill_switch, CompositeKillSwitch):
         found: List[KillSwitch] = []
@@ -688,7 +753,7 @@ def _extract_kill_switch_budget(
             f"({names}); specify total_budget or warmup_budget explicitly."
         )
     ks = matches[0]
-    if isinstance(ks, (WallClockKillSwitch, FLOPsKillSwitch)):
+    if isinstance(ks, (WallClockKillSwitch, FLOPsKillSwitch, StepKillSwitch)):
         return ks._budget.scaled(1.0)
     return None
 
@@ -1637,6 +1702,15 @@ def _compute_remaining_budget(
         return EpochBudget(
             max_epochs=max(1, total_budget.max_epochs - warmup_budget.max_epochs)
         )
+    if isinstance(total_budget, StepBudget) and isinstance(
+        warmup_budget, StepBudget
+    ):
+        rem_steps = total_budget.max_steps - warmup_budget.max_steps
+        if rem_steps < 1:
+            raise ValueError(
+                "warmup_budget must be strictly smaller than total_budget."
+            )
+        return StepBudget(max_steps=rem_steps)
     if isinstance(total_budget, WallClockBudget) and isinstance(
         warmup_budget, WallClockBudget
     ):

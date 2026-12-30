@@ -455,6 +455,11 @@ class RollbackWeightSafeguard:
         ``elapsed_train_seconds < min_train_seconds``, spike policies keep
         recording rolling history without triggering rollbacks; numerical
         divergence policies remain active at all times.
+    min_steps : int, default=0
+        Step-based warmup protection in effective optimizer steps (>= 0). While
+        ``elapsed_steps < min_steps``, spike policies keep recording rolling
+        history without triggering rollbacks; numerical divergence policies
+        remain active at all times.
     """
 
     def __init__(
@@ -467,6 +472,7 @@ class RollbackWeightSafeguard:
         restore_optimizer_state: bool = True,
         stop_on_min_lr: bool = True,
         min_train_seconds: float = 0.0,
+        min_steps: int = 0,
     ) -> None:
         if not 0.0 < lr_decay_factor < 1.0:
             raise ValueError(
@@ -490,6 +496,10 @@ class RollbackWeightSafeguard:
                 "min_train_seconds must be finite and >= 0.0, "
                 f"got {min_train_seconds!r}"
             )
+        if isinstance(min_steps, bool) or not isinstance(min_steps, int) or min_steps < 0:
+            raise ValueError(
+                f"min_steps must be an integer >= 0, got {min_steps!r}"
+            )
 
         self.policy: SafeguardPolicy = policy
         self.lr_decay_factor: float = float(lr_decay_factor)
@@ -499,6 +509,7 @@ class RollbackWeightSafeguard:
         self.restore_optimizer_state: bool = bool(restore_optimizer_state)
         self.stop_on_min_lr: bool = stop_on_min_lr
         self.min_train_seconds: float = min_train_sec_val
+        self.min_steps: int = int(min_steps)
 
         self.rollback_count: int = 0
         self.rollback_history: List[Dict[str, Any]] = []
@@ -514,8 +525,9 @@ class RollbackWeightSafeguard:
         best_val_loss: float,
         epoch: int,
         elapsed_train_seconds: Optional[float] = None,
+        elapsed_steps: Optional[int] = None,
     ) -> Optional[str]:
-        """Delegate epoch-level check to ``self.policy`` with optional time warmup.
+        """Delegate epoch-level check to ``self.policy`` with optional budget warmup.
 
         Parameters
         ----------
@@ -531,17 +543,27 @@ class RollbackWeightSafeguard:
             Accumulated pure training seconds. When provided and strictly less
             than ``self.min_train_seconds``, spike policies are suppressed while
             numerical divergence checks stay active.
+        elapsed_steps : Optional[int], default=None
+            Accumulated effective optimizer steps. When provided and strictly
+            less than ``self.min_steps``, spike policies are suppressed while
+            numerical divergence checks stay active.
 
         Returns
         -------
         Optional[str]
             Diagnostic trigger reason string if rollback is required, else None.
         """
-        suppress_spikes = (
+        suppress_time_spikes = (
             elapsed_train_seconds is not None
             and self.min_train_seconds > 0.0
             and float(elapsed_train_seconds) < self.min_train_seconds
         )
+        suppress_step_spikes = (
+            elapsed_steps is not None
+            and self.min_steps > 0
+            and int(elapsed_steps) < self.min_steps
+        )
+        suppress_spikes = suppress_time_spikes or suppress_step_spikes
         return _evaluate_policy_tree(
             self.policy,
             val_loss=val_loss,

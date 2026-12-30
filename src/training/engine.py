@@ -166,6 +166,7 @@ class TrainingEngine:
         self.gradient_accumulation_steps: int = int(gradient_accumulation_steps)
         self.elapsed_train_seconds: float = 0.0
         self.cumulative_flops: float = 0.0
+        self.elapsed_steps: int = 0
 
         epoch_step_params = inspect.signature(optimizer.epoch_step).parameters
         self._optimizer_accepts_train_metric: bool = (
@@ -234,6 +235,22 @@ class TrainingEngine:
                     f"got {checkpoint['cumulative_flops']}"
                 )
             self.cumulative_flops = flops_val
+
+        if (
+            "elapsed_steps" in checkpoint
+            and checkpoint["elapsed_steps"] is not None
+        ):
+            raw_steps = checkpoint["elapsed_steps"]
+            if (
+                isinstance(raw_steps, bool)
+                or not isinstance(raw_steps, int)
+                or raw_steps < 0
+            ):
+                raise ValueError(
+                    "elapsed_steps must be an integer >= 0, "
+                    f"got {raw_steps!r}"
+                )
+            self.elapsed_steps = int(raw_steps)
 
     def train(
         self,
@@ -310,6 +327,7 @@ class TrainingEngine:
                     best_val_loss=best_val_loss,
                     epoch=epoch,
                     elapsed_train_seconds=self.elapsed_train_seconds,
+                    elapsed_steps=self.elapsed_steps,
                 )
 
             if rollback_reason is not None and self.safeguard is not None:
@@ -443,6 +461,7 @@ class TrainingEngine:
             "best_checkpoint": self.checkpointer.get_best_checkpoint_path(),
             "elapsed_train_seconds": float(self.elapsed_train_seconds),
             "cumulative_flops": float(self.cumulative_flops),
+            "elapsed_steps": int(self.elapsed_steps),
         }
         if self.safeguard is not None:
             summary["rollback_count"] = self.safeguard.rollback_count
@@ -488,6 +507,7 @@ class TrainingEngine:
             save_states = dict(self.optimizer.get_state_dict())
         save_states["elapsed_train_seconds"] = float(self.elapsed_train_seconds)
         save_states["cumulative_flops"] = float(self.cumulative_flops)
+        save_states["elapsed_steps"] = int(self.elapsed_steps)
         if self.safeguard is not None:
             save_states["safeguard_state_dict"] = self.safeguard.state_dict()
         return save_states
@@ -590,6 +610,7 @@ class TrainingEngine:
 
                 self.elapsed_train_seconds += float(train_seconds)
                 self.cumulative_flops += self.flops_per_step
+                self.elapsed_steps += 1
 
                 if hasattr(self.optimizer, "record_step_budget"):
                     self.optimizer.record_step_budget(
@@ -690,6 +711,7 @@ class TrainingEngine:
             if is_window_end:
                 self.elapsed_train_seconds += float(window_train_seconds)
                 self.cumulative_flops += self.flops_per_step
+                self.elapsed_steps += 1
 
                 if hasattr(self.optimizer, "record_step_budget"):
                     self.optimizer.record_step_budget(

@@ -3,7 +3,7 @@
 Centralizes configuration parsing and object construction for:
 - Composable ``DynamicLRScheduler`` + ``PowerLawGainTrigger`` + ``MinLRKillSwitch``
 - Compute-budget scheduling & stopping (``WallClockKillSwitch``, ``FLOPsKillSwitch``,
-  ``warmup_budget_ratio``, ``sync_cuda_timing``, ``flops_per_step``)
+  ``StepKillSwitch``, ``warmup_budget_ratio``, ``sync_cuda_timing``, ``flops_per_step``)
 - Opt-in ``RollbackWeightSafeguard`` presets (``val_and_train``, ``val_only``,
   ``divergence_only``, or disabled ``none``)
 
@@ -53,6 +53,7 @@ OPTIONAL_BUDGET_KEYS: FrozenSet[str] = frozenset(
     {
         "wall_clock_hours",
         "max_flops",
+        "max_steps",
         "warmup_budget_ratio",
         "sync_cuda_timing",
         "flops_per_step",
@@ -170,7 +171,7 @@ def add_budget_args(parser: argparse.ArgumentParser) -> None:
         dest="wall_clock_hours",
         help=(
             "Pure training wall-clock time budget in hours (> 0.0). Attaches "
-            "WallClockKillSwitch (mutually exclusive with --max-flops)."
+            "WallClockKillSwitch (mutually exclusive with --max-flops and --max-steps)."
         ),
     )
     budget_group.add_argument(
@@ -181,7 +182,18 @@ def add_budget_args(parser: argparse.ArgumentParser) -> None:
         help=(
             "Cumulative FLOPs compute budget (> 0.0). Attaches FLOPsKillSwitch "
             "and requires --flops-per-step > 0 (mutually exclusive with "
-            "--wall-clock-hours)."
+            "--wall-clock-hours and --max-steps)."
+        ),
+    )
+    budget_group.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        dest="max_steps",
+        help=(
+            "Effective optimizer step budget (>= 1). Attaches StepKillSwitch "
+            "and drives step-granular scheduling (mutually exclusive with "
+            "--wall-clock-hours and --max-flops)."
         ),
     )
     parser.add_argument(
@@ -399,6 +411,7 @@ def build_kill_switch_from_args(args: argparse.Namespace) -> Optional[KillSwitch
         EarlyStoppingKillSwitch,
         FLOPsKillSwitch,
         MinLRKillSwitch,
+        StepKillSwitch,
         WallClockKillSwitch,
     )
 
@@ -439,6 +452,10 @@ def build_kill_switch_from_args(args: argparse.Namespace) -> Optional[KillSwitch
                 flops_per_step=flops_per_step,
             )
         )
+
+    max_steps = getattr(args, "max_steps", None)
+    if max_steps is not None:
+        switches.append(StepKillSwitch(max_steps=int(max_steps)))
 
     if not switches:
         return None
@@ -583,6 +600,7 @@ def build_safeguard_from_args(
     has_compute_budget = (
         getattr(args, "wall_clock_hours", None) is not None
         or getattr(args, "max_flops", None) is not None
+        or getattr(args, "max_steps", None) is not None
     )
     scheduler_name = getattr(args, "scheduler", None)
     if warmup_epochs_arg is not None:
@@ -645,6 +663,18 @@ def build_safeguard_from_args(
             float(wall_clock_hours_arg) * 3600.0 * float(warmup_budget_ratio_arg)
         )
 
+    min_steps = 0
+    max_steps_arg = getattr(args, "max_steps", None)
+    if (
+        max_steps_arg is not None
+        and warmup_budget_ratio_arg is not None
+        and warmup_epochs_arg is None
+    ):
+        min_steps = max(
+            1,
+            int(round(int(max_steps_arg) * float(warmup_budget_ratio_arg))),
+        )
+
     return RollbackWeightSafeguard(
         policy=policy,
         lr_decay_factor=float(getattr(args, "lr_decay_factor", 0.5)),
@@ -653,6 +683,7 @@ def build_safeguard_from_args(
         restore_source=getattr(args, "safeguard_restore_source", "best"),
         stop_on_min_lr=bool(getattr(args, "stop_below_min_lr", False)),
         min_train_seconds=min_train_seconds,
+        min_steps=min_steps,
     )
 
 
@@ -722,6 +753,7 @@ def format_budget_audit_lines(source: Any) -> List[str]:
     lines: List[str] = []
     wall_clock_hours = _get_field(source, "wall_clock_hours", None)
     max_flops = _get_field(source, "max_flops", None)
+    max_steps = _get_field(source, "max_steps", None)
     warmup_budget_ratio = _get_field(source, "warmup_budget_ratio", None)
     sync_cuda_timing = bool(_get_field(source, "sync_cuda_timing", False))
     raw_flops_per_step = _get_field(source, "flops_per_step", 0.0)
@@ -731,6 +763,8 @@ def format_budget_audit_lines(source: Any) -> List[str]:
         lines.append(f"  wall_clock_hours:             {wall_clock_hours}")
     if max_flops is not None:
         lines.append(f"  max_flops:                    {max_flops}")
+    if max_steps is not None:
+        lines.append(f"  max_steps:                    {max_steps}")
     if warmup_budget_ratio is not None:
         lines.append(f"  warmup_budget_ratio:          {warmup_budget_ratio}")
     if sync_cuda_timing or wall_clock_hours is not None:
@@ -933,15 +967,19 @@ def validate_budget_config(source: Any) -> None:
     """
     wall_clock_hours = _get_field(source, "wall_clock_hours", None)
     max_flops = _get_field(source, "max_flops", None)
+    max_steps = _get_field(source, "max_steps", None)
     warmup_budget_ratio = _get_field(source, "warmup_budget_ratio", None)
     warmup_epochs = _get_field(source, "warmup_epochs", None)
     sync_cuda_timing = _get_field(source, "sync_cuda_timing", None)
     flops_per_step = _get_field(source, "flops_per_step", None)
 
-    if wall_clock_hours is not None and max_flops is not None:
+    active_budgets = sum(
+        val is not None for val in (wall_clock_hours, max_flops, max_steps)
+    )
+    if active_budgets > 1:
         raise ValueError(
-            "Mutually exclusive compute stopping budgets: configure either "
-            "'wall_clock_hours' OR 'max_flops', not both."
+            "Mutually exclusive compute stopping budgets: configure at most one "
+            "of 'wall_clock_hours', 'max_flops', or 'max_steps'."
         )
 
     if wall_clock_hours is not None:
@@ -964,6 +1002,12 @@ def validate_budget_config(source: Any) -> None:
         if not math.isfinite(mf_val) or mf_val <= 0.0:
             raise ValueError(
                 f"max_flops must be finite and > 0.0, got {max_flops}."
+            )
+
+    if max_steps is not None:
+        if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
+            raise ValueError(
+                f"max_steps must be an integer >= 1, got {max_steps!r}."
             )
 
     if warmup_budget_ratio is not None:
@@ -1113,6 +1157,7 @@ def append_budget_cli_args(
     for key, flag in (
         ("wall_clock_hours", "--wall-clock-hours"),
         ("max_flops", "--max-flops"),
+        ("max_steps", "--max-steps"),
         ("warmup_budget_ratio", "--warmup-budget-ratio"),
     ):
         if run_config.get(key) is not None:

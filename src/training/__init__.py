@@ -71,6 +71,7 @@ from src.training.optimizers import (
     OptimizerController,
     OptimizerFactory,
     StandardOptimizer,
+    StepKillSwitch,
     WallClockKillSwitch,
 )
 from src.training.safeguards import (
@@ -153,6 +154,7 @@ __all__ = [
     "MinLRKillSwitch",
     "WallClockKillSwitch",
     "FLOPsKillSwitch",
+    "StepKillSwitch",
     "CompositeKillSwitch",
     # Orthogonal Compute Budgets
     "EpochBudget",
